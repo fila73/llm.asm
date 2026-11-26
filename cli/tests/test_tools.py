@@ -119,7 +119,7 @@ def test_tool_executor_files_and_dirs(tmp_path: Path) -> None:
 
     read_full = executor.execute(ToolCall(name="read_file", arguments={"path": "nested/hello.txt"}))
     assert read_full.ok is True
-    assert "line1\nline2\nline3\nline4\n" == read_full.output
+    assert read_full.output == "[file=hello.txt lines=4 bytes=24]\nline1\nline2\nline3\nline4\n"
 
     read_slice = executor.execute(
         ToolCall(
@@ -128,7 +128,7 @@ def test_tool_executor_files_and_dirs(tmp_path: Path) -> None:
         )
     )
     assert read_slice.ok is True
-    assert read_slice.output == "2: line2\n3: line3"
+    assert read_slice.output == "[file=hello.txt lines=4 bytes=24]\n2: line2\n3: line3"
 
     missing = executor.execute(ToolCall(name="read_file", arguments={"path": "missing.txt"}))
     assert missing.ok is False
@@ -185,7 +185,8 @@ def test_format_tool_result_for_model_utf8_single_line() -> None:
     assert "\n" not in formatted
     assert "\r" not in formatted
     assert "\x07" not in formatted
-    assert formatted.startswith("TOOL_RESULT (read_file, ok): řádek 1 | řádek 2 | ")
+    assert formatted.startswith("<tool_response>[read_file ok] řádek 1 | řádek 2 | ")
+    assert formatted.endswith("</tool_response>")
     encoded = formatted.encode("utf-8")
     assert len(encoded) <= 200
     assert encoded.decode("utf-8") == formatted
@@ -226,7 +227,10 @@ def test_app_readonly_tool_loop_auto_executes(tmp_path: Path) -> None:
     assert result.answer == "The file contains alpha-beta-gamma."
     assert len(transport.sent_lines) == 2
     assert transport.sent_lines[0].startswith(build_tool_primer() + " User: ")
-    assert transport.sent_lines[1] == "TOOL_RESULT (read_file, ok): alpha-beta-gamma"
+    assert (
+        transport.sent_lines[1]
+        == "<tool_response>[read_file ok] [file=secret.txt lines=1 bytes=16] | alpha-beta-gamma</tool_response>"
+    )
     assert app.tools_primed is True
 
 
@@ -239,7 +243,7 @@ def test_app_mutating_tool_confirmation_deny_once_always(tmp_path: Path) -> None
     ]
     app.send_and_render("Write out.txt", confirm_tool_fn=lambda _c: "n")
     assert not (tmp_path / "out.txt").exists()
-    assert "TOOL_RESULT (write_file, error): Denied by user" == transport.sent_lines[1]
+    assert "<tool_response>[write_file error] Denied by user</tool_response>" == transport.sent_lines[1]
     assert app.auto_approve is False
 
     # Approve once with 'y'
@@ -335,7 +339,7 @@ def test_app_local_tool_commands_and_reset_behavior(tmp_path: Path) -> None:
     sent_before = len(transport.sent_lines)
     assert app.handle_input("/ps! Write-Output 'to-model'") is True
     assert len(transport.sent_lines) == sent_before + 1
-    assert "TOOL_RESULT (powershell, ok):" in transport.sent_lines[-1]
+    assert "<tool_response>[powershell ok]" in transport.sent_lines[-1]
     assert "to-model" in transport.sent_lines[-1]
 
 

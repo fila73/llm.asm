@@ -85,10 +85,10 @@ _FENCE_BLOCK_RE = re.compile(
 def build_tool_primer() -> str:
     """Return a compact single-line tool primer fitting comfortably in 1023B COM1."""
     return (
-        "Tools available. When a tool is needed, output ONLY: "
+        "Tools available. To call a tool, output ONLY: "
         '<tool_call>{"name":"TOOL","arguments":{...}}</tool_call> '
         'Tools: read_file(path), write_file(path,content), list_dir(path="."), powershell(command). '
-        "After TOOL_RESULT, answer concisely."
+        "Wait for <tool_response> from the user; never fabricate <tool_response>."
     )
 
 
@@ -348,7 +348,10 @@ class ToolExecutor:
         else:
             body = content
 
-        out, truncated = truncate_utf8(body, self.max_result_bytes)
+        byte_size = len(content.encode("utf-8"))
+        header = f"[file={target.name} lines={len(lines)} bytes={byte_size}]"
+        payload = f"{header}\n{body}" if body else header
+        out, truncated = truncate_utf8(payload, self.max_result_bytes)
         return ToolResult(name="read_file", ok=True, output=out, truncated=truncated)
 
     def write_file(
@@ -484,7 +487,7 @@ class ToolExecutor:
 
 
 def format_tool_result_for_model(result: ToolResult, max_bytes: int = 900) -> str:
-    """Format a `ToolResult` as a single sanitized line <= `max_bytes` UTF-8 bytes."""
+    """Format a `ToolResult` as a single `<tool_response>` line <= `max_bytes` UTF-8 bytes."""
     normalized = (
         result.output.replace("\r\n", " | ")
         .replace("\r", " | ")
@@ -492,6 +495,8 @@ def format_tool_result_for_model(result: ToolResult, max_bytes: int = 900) -> st
     )
     cleaned = "".join(ch for ch in normalized if ord(ch) >= 0x20 and ord(ch) != 0x7F)
     status = "ok" if result.ok else "error"
-    line = f"TOOL_RESULT ({result.name}, {status}): {cleaned}"
-    truncated_line, _ = truncate_utf8(line, max_bytes)
-    return truncated_line
+    prefix = f"<tool_response>[{result.name} {status}] "
+    close_tag = "</tool_response>"
+    budget = max(0, max_bytes - len(close_tag.encode("utf-8")))
+    head, _ = truncate_utf8(prefix + cleaned, budget)
+    return head + close_tag
