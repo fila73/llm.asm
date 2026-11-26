@@ -1,0 +1,57 @@
+"""CLI entrypoint for `aios-cli`."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from .app import AiosReplApp, configure_utf8_console
+from .transport import BareMetalSerialTransport, MockTransport
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aios-cli",
+        description="Interactive terminal CLI for bare-metal Qwen3-0.6B OS over Proxmox serial.",
+    )
+    parser.add_argument("--host", default="10.0.1.63", help="Proxmox host IP/hostname (default: 10.0.1.63)")
+    parser.add_argument("--user", default="root", help="SSH username (default: root)")
+    parser.add_argument("--vmid", type=int, default=250, help="Proxmox VM ID (default: 250)")
+    parser.add_argument("--once", default=None, help="Send a single prompt and exit")
+    parser.add_argument("--raw", action="store_true", help="Disable Markdown rendering and show raw output")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
+    parser.add_argument("--install-font", action="store_true", help="Install Obel Mono font and exit")
+    parser.add_argument("--mock", action="store_true", help="Use offline mock transport instead of SSH")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_utf8_console()
+    args = build_parser().parse_args(argv)
+
+    if args.install_font:
+        try:
+            from .font_setup import install_obel_mono  # type: ignore[import-not-found]
+        except ImportError:
+            print(
+                "font_setup module is not available yet; install Obel Mono manually.",
+                file=sys.stderr,
+            )
+            return 1
+        install_obel_mono()
+        return 0
+
+    transport = (
+        MockTransport(host=args.host, user=args.user, vmid=args.vmid)
+        if args.mock
+        else BareMetalSerialTransport(host=args.host, user=args.user, vmid=args.vmid)
+    )
+    app = AiosReplApp(transport=transport, raw_mode=args.raw, no_color=args.no_color)
+
+    if args.once is not None:
+        return app.run_once(args.once)
+    return app.run_repl()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

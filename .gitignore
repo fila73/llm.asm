@@ -5,3 +5,7 @@ llm.asm/runs/
 *.asmbin
 *.safetensors
 __pycache__/
+cli/.venv/
+cli/*.egg-info/
+.pytest_cache/
+

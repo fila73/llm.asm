@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aios-cli"
+version = "0.1.0"
+description = "Interactive terminal CLI for bare-metal Qwen3-0.6B OS (02-baremetal-os) over Proxmox serial socket"
+requires-python = ">=3.11"
+dependencies = [
+    "prompt_toolkit>=3.0.48",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+aios-cli = "aios_cli.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aios_cli*"]

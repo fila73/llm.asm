@@ -1,0 +1,242 @@
+"""Unit tests for aios_cli."""
+
+from __future__ import annotations
+
+import json
+import threading
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from prompt_toolkit.application import Application
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.completion import CompleteEvent
+from prompt_toolkit.document import Document
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.layout import Layout, Window
+from prompt_toolkit.layout.controls import BufferControl
+from prompt_toolkit.output import DummyOutput
+from rich.console import Console
+
+from aios_cli.app import AiosReplApp, SlashAndEmojiCompleter, build_key_bindings
+from aios_cli.emoji_utils import EMOJI_MAP, expand_shortcodes, search_emojis
+from aios_cli.markdown_view import (
+    extract_code_blocks,
+    render_turn_group,
+    split_think_and_answer,
+)
+from aios_cli.transport import (
+    MockTransport,
+    TurnStats,
+    clean_serial_output,
+    parse_stats_lines,
+    prepare_serial_line,
+)
+
+
+def _run_ptk_sequence(sequence: str, submit_with_enter: bool = True) -> str:
+    """Drive a real prompt_toolkit Application over a pipe input and return accepted text."""
+    submit_ref = [submit_with_enter]
+    kb = build_key_bindings(submit_ref)
+    result_holder: list[str] = []
+
+    with create_pipe_input() as inp:
+        app: Application[str]
+
+        def _accept(buf: Buffer) -> bool:
+            result_holder.append(buf.text)
+            app.exit(result=buf.text)
+            return True
+
+        buf = Buffer(multiline=True, accept_handler=_accept)
+        app = Application(
+            layout=Layout(Window(BufferControl(buffer=buf))),
+            key_bindings=kb,
+            input=inp,
+            output=DummyOutput(),
+        )
+
+        timer = threading.Timer(2.0, lambda: app.exit(result="__TIMEOUT__"))
+        timer.start()
+        try:
+            inp.send_text(sequence)
+            out = app.run()
+        finally:
+            timer.cancel()
+
+    return result_holder[0] if result_holder else out
+
+
+def test_keybindings_shift_enter_inserts_newline() -> None:
+    out = _run_ptk_sequence("hello\x1b[13;2uworld\r")
+    assert out == "hello\nworld"
+
+
+def test_keybindings_xterm_shift_enter_inserts_newline() -> None:
+    out = _run_ptk_sequence("foo\x1b[27;2;13~bar\r")
+    assert out == "foo\nbar"
+
+
+def test_keybindings_ctrl_j_inserts_newline() -> None:
+    out = _run_ptk_sequence("line1\nline2\r")
+    assert out == "line1\nline2"
+
+
+def test_keybindings_arrow_navigation_and_midline_edit() -> None:
+    # Type "abcd\nefgh", move Up (to "abcd|" col 4), Left x2 (to "ab|cd"), insert "X" -> "abXcd",
+    # move Down (to "efg|h"), Right (to "efgh|"), insert "Y", then Enter to submit.
+    seq = "abcd\nefgh\x1b[A\x1b[D\x1b[DX\x1b[B\x1b[CY\r"
+    out = _run_ptk_sequence(seq)
+    assert out == "abXcd\nefghY"
+
+
+def test_keybindings_multiline_toggle_mode() -> None:
+    # When submit_with_enter=False: Enter inserts newline, Alt+Enter submits.
+    out = _run_ptk_sequence("first\rsecond\x1b\r", submit_with_enter=False)
+    assert out == "first\nsecond"
+
+
+def test_emoji_map_and_expand_shortcodes() -> None:
+    assert len(EMOJI_MAP) >= 75
+    assert expand_shortcodes("Ahoj :cz: :rocket: :brain:") == "Ahoj 🇨🇿 🚀 🧠"
+    # Must leave URLs, C++ namespaces, timestamps, and unknown :shortcodes: untouched.
+    untouched = "https://example.com:8080 std::vector 23:45:00 :unknown_code_xyz:"
+    assert expand_shortcodes(untouched) == untouched
+
+
+def test_search_emojis() -> None:
+    all_items = search_emojis()
+    assert len(all_items) == len(EMOJI_MAP)
+    roc = dict(search_emojis("rock"))
+    assert "rocket" in roc
+    assert roc["rocket"] == "🚀"
+
+
+def test_split_think_and_answer() -> None:
+    assert split_think_and_answer("Plain answer") == ("", "Plain answer", False)
+
+    think, ans, is_thinking = split_think_and_answer("<think>step 1\nstep 2</think>\nFinal answer")
+    assert think == "step 1\nstep 2"
+    assert ans == "Final answer"
+    assert is_thinking is False
+
+    think_s, ans_s, is_thinking_s = split_think_and_answer("<think>streaming thought...")
+    assert think_s == "streaming thought..."
+    assert ans_s == ""
+    assert is_thinking_s is True
+
+
+def test_extract_code_blocks() -> None:
+    md = (
+        "Here is Python:\n"
+        "```python\n"
+        "print('hi')\n"
+        "```\n"
+        "And plain:\n"
+        "```\n"
+        "raw line\n"
+        "```\n"
+    )
+    blocks = extract_code_blocks(md)
+    assert blocks == [("python", "print('hi')"), ("", "raw line")]
+
+
+def test_prepare_serial_line_multiline_and_control_chars() -> None:
+    line, was_multi, was_trunc = prepare_serial_line("line1\r\nline2\t\x07\x00line3")
+    assert line == "line1 line2line3"
+    assert was_multi is True
+    assert was_trunc is False
+
+
+def test_prepare_serial_line_utf8_truncation_boundary() -> None:
+    # Mix of 2-byte Czech chars and 4-byte emoji exceeding 1023 bytes.
+    payload = ("Příliš žluťoučký kůň 🚀 " * 60).strip()
+    assert len(payload.encode("utf-8")) > 1023
+    line, was_multi, was_trunc = prepare_serial_line(payload, max_bytes=1023)
+    assert was_multi is False
+    assert was_trunc is True
+    encoded = line.encode("utf-8")
+    assert len(encoded) <= 1023
+    # Ensure valid UTF-8 roundtrip with no replacement chars.
+    assert encoded.decode("utf-8") == line
+
+
+def test_parse_stats_lines_and_clean_serial_output() -> None:
+    raw = (
+        "Explain CPU cache\r\n"
+        "A CPU cache is fast SRAM.\n"
+        "[asm-llm-os] prefill: 24 tok in 1234.56 ms (19.44 tok/s)\n"
+        "[asm-llm-os] decode : 42 tok in 3456.78 ms (11.86 tok/s, cores=6) ctx=66/2048\n"
+        "\nasm-llm> "
+    )
+    answer, stats = clean_serial_output(raw, "Explain CPU cache")
+    assert answer == "A CPU cache is fast SRAM."
+    assert stats == TurnStats(
+        prefill_tok=24,
+        prefill_ms=1234.56,
+        prefill_tps=19.44,
+        decode_tok=42,
+        decode_ms=3456.78,
+        decode_tps=11.86,
+        cores=6,
+        ctx_used=66,
+        ctx_max=2048,
+    )
+    assert parse_stats_lines("no telemetry here") is None
+
+
+def test_slash_and_emoji_completer() -> None:
+    completer = SlashAndEmojiCompleter()
+    event = CompleteEvent()
+
+    slash_comps = list(completer.get_completions(Document("/co"), event))
+    assert any(c.text == "/copy" for c in slash_comps)
+
+    emoji_comps = list(completer.get_completions(Document("hello :roc"), event))
+    assert len(emoji_comps) == 1
+    assert emoji_comps[0].text == ":rocket:"
+    assert emoji_comps[0].start_position == -4
+
+    mid_comps = list(completer.get_completions(Document("/file some/pa"), event))
+    assert mid_comps == []
+
+
+def test_render_turn_group_output() -> None:
+    stats = TurnStats(prefill_tok=10, prefill_tps=20.0, decode_tok=15, decode_tps=12.0, cores=6, ctx_used=25, ctx_max=2048)
+    group = render_turn_group("thinking...", "**bold**", False, False, stats, 1.5)
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    console.print(group)
+    rendered = buf.getvalue()
+    assert "Thinking" in rendered
+    assert "bold" in rendered
+    assert "ctx 25/2048" in rendered
+
+
+def test_repl_app_commands_and_mock_transport(tmp_path: Path) -> None:
+    transport = MockTransport()
+    app = AiosReplApp(transport=transport, no_color=True, history_path=tmp_path / "hist")
+    app.console = Console(file=StringIO(), no_color=True, width=100)
+
+    assert app.run_once("ahoj :rocket:") == 0
+    assert transport.sent_lines[-1] == "ahoj 🚀"
+    assert app.ctx_used > 0
+
+    assert app.handle_input("/raw") is True
+    assert app.raw_mode is True
+    assert app.handle_input("/multiline") is True
+    assert app.submit_with_enter_ref[0] is False
+
+    md_path = tmp_path / "chat.md"
+    json_path = tmp_path / "chat.json"
+    assert app.handle_input(f"/save {md_path}") is True
+    assert app.handle_input(f"/export {json_path}") is True
+    assert md_path.exists()
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert len(data["turns"]) == 1
+
+    # /halt requires 'y'
+    assert app.handle_input("/halt", confirm_fn=lambda: "n") is True
+    assert transport.sent_lines[-1] != "/halt"
+    assert app.handle_input("/halt", confirm_fn=lambda: "y") is False
+    assert transport.sent_lines[-1] == "/halt"
