@@ -46,6 +46,7 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
     .\aios.ps1 --once "Explain CPU caches in 2 sentences :rocket:"
     ```
   - Keybindings: `Up`/`Down`/`Left`/`Right` multiline cursor navigation, `Shift+Enter` / `Ctrl+J` / `Alt+Enter` for newline, `Enter` to send (`/multiline` toggles mode), Tab-complete for `/commands` and `:emoji:` shortcodes, plus `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/think`, `/nothink`, `/clear`.
+  - **Local Tool Calling (`read_file`, `write_file`, `list_dir`, `powershell`):** Enabled by default (`--no-tools` to disable, `--auto-approve` to skip confirmation on `write_file`/`powershell`, `--cwd <dir>` to set workspace). Includes `/tools [on|off|auto|ask|list]`, `/cwd [path]`, `/ps <cmd>` (`/ps! <cmd>` sends output to the model), and `/read <path>`.
 - **Proxmox Web UI:** Open `https://10.0.1.63:8006` -> VM `250 (asm-llm-os)` -> **Console** (noVNC 80x25 VGA + PS/2 keyboard).
 - **Raw Serial Terminal via SSH:**
   ```bash

@@ -46,6 +46,7 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
     .\aios.ps1 --once "Vysvětli CPU cache jednou větou :rocket:"
     ```
   - Ovládání: šipky `Nahoru`/`Dolů`/`Doleva`/`Doprava` v rámci celého promptu, nový řádek přes `Shift+Enter` / `Ctrl+J` / `Alt+Enter`, odeslání přes `Enter` (`/multiline` přepíná režim), Tab našeptávač pro `/příkazy` a `:emoji:`, dále `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/think`, `/nothink`, `/clear`.
+  - **Lokální tool calling (`read_file`, `write_file`, `list_dir`, `powershell`):** Zapnuto výchozím nastavením (`--no-tools` vypne, `--auto-approve` přeskočí potvrzení `[y/N/a]` pro `write_file`/`powershell`, `--cwd <cesta>` nastaví pracovní adresář). Navíc přímé příkazy `/tools [on|off|auto|ask|list]`, `/cwd [cesta]`, `/ps <příkaz>` (`/ps! <příkaz>` pošle výstup i modelu) a `/read <cesta>`.
 - **Proxmox Web UI:** `https://10.0.1.63:8006` -> VM `250 (asm-llm-os)` -> **Console** (noVNC 80×25 VGA + PS/2 klávesnice).
 - **Sériový terminál přes SSH:**
   ```bash
