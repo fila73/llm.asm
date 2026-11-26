@@ -35,6 +35,17 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
   - Živý test na VM `250`: `/bench` **11.92 tok/s** decode (`12.10 tok/s` prefill), dotaz na hlavní město ČR: `"The capital of the Czech Republic is Prague."` (**12.33 tok/s** decode).
 
 ## Jak se připojit k VM `250`
+- **Dedikovaný Rich CLI klient (`Obel Mono` + víceřádkový editor + živý Markdown + Emoji):**
+  - Spuštění ve Windows Terminálu s profilem **AIOS CLI** (font **Obel Mono**):
+    ```powershell
+    .\aios-wt.ps1
+    ```
+  - Nebo přímo v aktuálním terminálu:
+    ```powershell
+    .\aios.ps1
+    .\aios.ps1 --once "Vysvětli CPU cache jednou větou :rocket:"
+    ```
+  - Ovládání: šipky `Nahoru`/`Dolů`/`Doleva`/`Doprava` v rámci celého promptu, nový řádek přes `Shift+Enter` / `Ctrl+J` / `Alt+Enter`, odeslání přes `Enter` (`/multiline` přepíná režim), Tab našeptávač pro `/příkazy` a `:emoji:`, dále `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/think`, `/nothink`, `/clear`.
 - **Proxmox Web UI:** `https://10.0.1.63:8006` -> VM `250 (asm-llm-os)` -> **Console** (noVNC 80×25 VGA + PS/2 klávesnice).
 - **Sériový terminál přes SSH:**
   ```bash

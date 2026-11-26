@@ -25,3 +25,8 @@
 6. **Oprava `\r\n` na COM1 & technická studie:**
    - Opraveno `serial_putc` v `02-baremetal-os/drivers.asm` (emituje `\r\n` pro raw terminály jako `qm terminal` ve Windows Terminálu), ISO přebuilděno a znovu nasazeno na VM `250`.
    - Sepsána analýza využití >3 GiB RAM, delšího kontextu a větších modelů (`1.7B`–`30B-A3B MoE`) v `docs/memory_and_scaling_study.md`.
+7. **Interaktivní CLI nástroj `aios-cli` + font `Obel Mono`:**
+   - Vytvořen balíček `cli/aios_cli` (`prompt_toolkit`, `rich`) + spouštěče `aios.ps1` a `aios-wt.ps1`.
+   - Nainstalován font **Obel Mono** (20 TTF řezů do `%LOCALAPPDATA%\Microsoft\Windows\Fonts` + Windows registry + zálohovaný profil `AIOS CLI` ve Windows Terminálu).
+   - Implementován víceřádkový editor (U/D/L/R kurzory, `Shift+Enter` / `Ctrl+J` / `Alt+Enter` nový řádek), živý streaming Markdown + `<think>` panel, `:emoji:` shortcodes s Tab našeptávačem, historie, `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/clear`.
+   - Ověřeno 15 unit testy (`pytest`) i živým dotazem proti VM `250`.

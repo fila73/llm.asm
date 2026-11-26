@@ -35,8 +35,19 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
   - Live `/bench` inside VM `250`: `12.10 tok/s` prefill, **`11.92 tok/s`** decode (`cores=6`); prompt `"What is the capital of the Czech Republic? Answer in one short sentence."` -> `"The capital of the Czech Republic is Prague."` (`12.33 tok/s` decode).
 
 ## How to Use VM `250`
+- **Dedicated Rich CLI (`Obel Mono` + Multiline + Live Markdown + Emoji):**
+  - Launch in Windows Terminal with the **Obel Mono** profile (`AIOS CLI`):
+    ```powershell
+    .\aios-wt.ps1
+    ```
+  - Or run directly in your current terminal:
+    ```powershell
+    .\aios.ps1
+    .\aios.ps1 --once "Explain CPU caches in 2 sentences :rocket:"
+    ```
+  - Keybindings: `Up`/`Down`/`Left`/`Right` multiline cursor navigation, `Shift+Enter` / `Ctrl+J` / `Alt+Enter` for newline, `Enter` to send (`/multiline` toggles mode), Tab-complete for `/commands` and `:emoji:` shortcodes, plus `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/think`, `/nothink`, `/clear`.
 - **Proxmox Web UI:** Open `https://10.0.1.63:8006` -> VM `250 (asm-llm-os)` -> **Console** (noVNC 80x25 VGA + PS/2 keyboard).
-- **Serial Terminal via SSH:**
+- **Raw Serial Terminal via SSH:**
   ```bash
   ssh root@10.0.1.63 -t "qm terminal 250"
   ```
