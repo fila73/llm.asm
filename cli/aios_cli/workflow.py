@@ -46,7 +46,7 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "create file",
             "write to",
         ),
-        "Hint: use write_file(path,content).",
+        "Hint: use write_file(path,content) and put the actual requested text inside content.",
     ),
     (
         (
@@ -133,7 +133,7 @@ def deterministic_sanity_check(
     """Run fast deterministic checks on candidate answer and tool execution history."""
     if "<tool_response" in answer or "TOOL_RESULT (" in answer:
         return False, "fabricated tool output"
-    if "<tool_call>" in answer:
+    if "<tool_call" in answer:
         return False, "unexecuted tool_call in answer"
     if hints.needs_tool and not tool_history:
         return False, "missing required tool call"

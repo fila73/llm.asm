@@ -666,7 +666,7 @@ class AiosReplApp:
         result: TurnResult | None = None
 
         for attempt in range(1, self.max_retries + 1):
-            will_prime = not self.tools_primed
+            will_prime = hints.needs_tool and not self.tools_primed
             wire_source = (
                 f"{build_tool_primer()} User: {next_body}" if will_prime else next_body
             )
@@ -715,7 +715,10 @@ class AiosReplApp:
                 self.console.print(
                     f"[yellow]🔄 Pokus {attempt}/{self.max_retries} neprošel ({reason}) — zkouším znovu...[/yellow]"
                 )
-                if self.ctx_used > 1100:
+                if (
+                    reason in {"fabricated tool output", "unexecuted tool_call in answer"}
+                    or self.ctx_used > 1100
+                ):
                     self.transport.send_line("/clear")
                     self.ctx_used = 0
                     self.tools_primed = False

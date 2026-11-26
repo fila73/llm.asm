@@ -237,11 +237,12 @@ def test_workflow_catches_hallucinated_tool_result_and_retries(tmp_path: Path) -
     result = app.send_and_render("Kolikrát se v souboru README_CZ.md vyskytuje slovo houba?")
     assert result is not None
     assert "0krát" in result.answer
-    assert len(transport.sent_lines) == 4
-    assert "Retry 2: Previous attempt failed (fabricated tool output)." in transport.sent_lines[1]
-    assert "<tool_response>[search_text ok]" in transport.sent_lines[2]
-    assert "matches=0" in transport.sent_lines[2]
-    assert transport.sent_lines[3].startswith("Sanity check:")
+    assert len(transport.sent_lines) == 5
+    assert transport.sent_lines[1] == "/clear"
+    assert "Retry 2: Previous attempt failed (fabricated tool output)." in transport.sent_lines[2]
+    assert "<tool_response>[search_text ok]" in transport.sent_lines[3]
+    assert "matches=0" in transport.sent_lines[3]
+    assert transport.sent_lines[4].startswith("Sanity check:")
     output = buf.getvalue()
     assert "Pokus 1/3 neprošel" in output
     assert "Sanity check: OK" in output
@@ -296,7 +297,38 @@ def test_workflow_auto_clear_when_ctx_over_1100_before_retry(tmp_path: Path) -> 
     assert result.answer == "1 match."
     # Sent lines: [attempt1, "/clear", attempt2 (re-primed), tool_response, sanity_check]
     assert transport.sent_lines[1] == "/clear"
-    assert "Tools available." in transport.sent_lines[2]
+    assert "Local tools:" in transport.sent_lines[2]
+    assert "Retry 2:" in transport.sent_lines[2]
+
+
+def test_workflow_pure_chat_does_not_inject_tool_primer(tmp_path: Path) -> None:
+    app, transport, _ = _make_workflow_app(tmp_path, workflow_mode="on")
+    transport.canned_responses = ["Kytka!", "Podzim tiše usíná."]
+
+    res1 = app.send_and_render("řekni kytka")
+    res2 = app.send_and_render("Napiš haiku o tom jak umírá podzim")
+    assert res1 is not None and res1.answer == "Kytka!"
+    assert res2 is not None and res2.answer == "Podzim tiše usíná."
+    assert transport.sent_lines == ["řekni kytka", "Napiš haiku o tom jak umírá podzim"]
+    assert app.tools_primed is False
+
+
+def test_workflow_clears_kv_cache_on_poisoned_tool_call_placeholder(tmp_path: Path) -> None:
+    (tmp_path / "pokus.txt").write_text("obsah", encoding="utf-8")
+    app, transport, _ = _make_workflow_app(tmp_path, workflow_mode="on", max_retries=2)
+    transport.ctx_used = 150
+    transport.canned_responses = [
+        '<tool_call>{"name":"TOOL","arguments":{}}</tool_call>',
+        '<tool_call>{"name":"read_file","arguments":{"path":"pokus.txt"}}</tool_call>',
+        "Soubor obsahuje: obsah",
+        "OK",
+    ]
+
+    result = app.send_and_render("Přečti pokus.txt")
+    assert result is not None
+    assert result.answer == "Soubor obsahuje: obsah"
+    assert transport.sent_lines[1] == "/clear"
+    assert "Local tools:" in transport.sent_lines[2]
     assert "Retry 2:" in transport.sent_lines[2]
 
 

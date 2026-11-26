@@ -26,6 +26,7 @@ def test_build_tool_primer_fits_serial_budget() -> None:
     assert len(primer.encode("utf-8")) <= 315
     assert "<tool_call>" in primer
     assert "search_text(path,pattern)" in primer
+    assert '"TOOL"' not in primer
 
 
 def test_parse_tool_calls_standard_and_qwen_malformed() -> None:

@@ -367,12 +367,14 @@ class MockTransport:
                     "Multi-level caches (L1, L2, L3) balance speed and capacity."
                 )
             elif self.think_enabled:
+                echo_text = line.split(" User: ", 1)[-1]
                 body = (
-                    f"<think>Analyzing user prompt: {line}</think>\n"
-                    f"**Mock response** for `{line}` :rocket:"
+                    f"<think>Analyzing user prompt: {echo_text}</think>\n"
+                    f"**Mock response** for `{echo_text}` :rocket:"
                 )
             else:
-                body = f"**Mock response** for `{line}` :rocket:"
+                echo_text = line.split(" User: ", 1)[-1]
+                body = f"**Mock response** for `{echo_text}` :rocket:"
 
             prefill_tok = max(4, len(line.split()) * 2)
             decode_tok = max(8, len(body.split()) * 2)

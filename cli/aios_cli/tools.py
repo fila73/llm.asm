@@ -98,13 +98,12 @@ _MAX_SEARCH_PREVIEW_LINES: int = 25
 
 
 def build_tool_primer() -> str:
-    """Return a compact single-line tool primer fitting comfortably in 1023B COM1."""
+    """Return a compact single-line tool primer without copyable placeholders."""
     return (
-        "Tools available. To call a tool, output ONLY: "
-        '<tool_call>{"name":"TOOL","arguments":{...}}</tool_call> '
-        'Tools: read_file(path), write_file(path,content), list_dir(path="."), '
+        "Local tools: read_file(path), write_file(path,content), list_dir(path), "
         "search_text(path,pattern), powershell(command). "
-        "Wait for <tool_response> from the user; never fabricate <tool_response>."
+        'To call one, output <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
+        "(with the chosen name and arguments) and wait for <tool_response>."
     )
 
 
