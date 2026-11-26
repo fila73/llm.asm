@@ -1,0 +1,7 @@
+llm.asm/build/
+llm.asm/models/
+llm.asm/runs/
+*.iso
+*.asmbin
+*.safetensors
+__pycache__/
