@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from .app import AiosReplApp, configure_utf8_console
 from .transport import BareMetalSerialTransport, MockTransport
@@ -22,6 +23,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
     parser.add_argument("--install-font", action="store_true", help="Install Obel Mono font and exit")
     parser.add_argument("--mock", action="store_true", help="Use offline mock transport instead of SSH")
+    parser.add_argument("--no-tools", action="store_true", help="Disable local tool calling")
+    parser.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help="Auto-approve mutating local tools (write_file, powershell)",
+    )
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        help="Working directory for local tools (default: current directory)",
+    )
     return parser
 
 
@@ -46,7 +58,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.mock
         else BareMetalSerialTransport(host=args.host, user=args.user, vmid=args.vmid)
     )
-    app = AiosReplApp(transport=transport, raw_mode=args.raw, no_color=args.no_color)
+    app = AiosReplApp(
+        transport=transport,
+        raw_mode=args.raw,
+        no_color=args.no_color,
+        tools_enabled=not args.no_tools,
+        auto_approve=args.auto_approve,
+        cwd=Path(args.cwd) if args.cwd else None,
+    )
 
     if args.once is not None:
         return app.run_once(args.once)

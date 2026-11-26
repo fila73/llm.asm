@@ -215,7 +215,12 @@ def test_render_turn_group_output() -> None:
 
 def test_repl_app_commands_and_mock_transport(tmp_path: Path) -> None:
     transport = MockTransport()
-    app = AiosReplApp(transport=transport, no_color=True, history_path=tmp_path / "hist")
+    app = AiosReplApp(
+        transport=transport,
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+    )
     app.console = Console(file=StringIO(), no_color=True, width=100)
 
     assert app.run_once("ahoj :rocket:") == 0

@@ -26,6 +26,15 @@ from rich.text import Text
 
 from .emoji_utils import EMOJI_MAP, expand_shortcodes, search_emojis
 from .markdown_view import extract_code_blocks, render_turn_group, split_think_and_answer
+from .tools import (
+    TOOL_SPECS,
+    ToolCall,
+    ToolExecutor,
+    ToolResult,
+    build_tool_primer,
+    format_tool_result_for_model,
+    parse_tool_calls,
+)
 from .transport import (
     BareMetalSerialTransport,
     SerialTransport,
@@ -39,6 +48,10 @@ LOCAL_COMMANDS: dict[str, str] = {
     "/save": "Uloží celou konverzaci jako Markdown (/save [soubor.md])",
     "/export": "Uloží JSON přepis konverzace (/export [soubor.json])",
     "/file": "Načte lokální soubor jako prompt (/file <cesta>)",
+    "/tools": "Ovládání lokálních nástrojů (/tools [on|off|auto|ask|list])",
+    "/cwd": "Zobrazí nebo změní pracovní adresář nástrojů (/cwd [cesta])",
+    "/ps": "Spustí PowerShell (/ps <cmd>, /ps! <cmd> pošle výsledek modelu)",
+    "/read": "Načte a zobrazí lokální soubor v panelu (/read <cesta>)",
     "/raw": "Přepne Markdown / RAW zobrazení",
     "/retry": "Znovu odešle poslední prompt",
     "/status": "Zobrazí stav VM, kontext a latenci",
@@ -60,6 +73,16 @@ REMOTE_COMMANDS: dict[str, str] = {
 }
 
 ALL_COMMANDS: dict[str, str] = {**LOCAL_COMMANDS, **REMOTE_COMMANDS}
+_REMOTE_OS_COMMANDS: set[str] = {
+    "/bench",
+    "/think",
+    "/nothink",
+    "/clear",
+    "/new",
+    "/reset",
+    "/halt",
+    "/help",
+}
 
 _EMOJI_TOKEN_RE = re.compile(r":([a-z0-9_+-]*)$")
 
@@ -205,6 +228,10 @@ class AiosReplApp:
         raw_mode: bool = False,
         no_color: bool = False,
         history_path: Path | None = None,
+        tools_enabled: bool = True,
+        auto_approve: bool = False,
+        cwd: Path | None = None,
+        max_tool_steps: int = 4,
     ) -> None:
         self.transport: SerialTransport = transport or BareMetalSerialTransport()
         self.raw_mode = raw_mode
@@ -220,6 +247,11 @@ class AiosReplApp:
         self.history_turns: list[dict[str, object]] = []
         self.prompt_history: list[str] = []
         self.history_path = history_path or (Path.home() / ".aios_cli_history")
+        self.tools_enabled = tools_enabled
+        self.auto_approve = auto_approve
+        self.max_tool_steps = max_tool_steps
+        self.tool_executor = ToolExecutor(cwd=cwd)
+        self.tools_primed = False
         self.console = Console(no_color=no_color, highlight=not no_color)
 
     def _print_banner(self) -> None:
@@ -299,25 +331,8 @@ class AiosReplApp:
         )
         return target
 
-    def send_and_render(self, prompt: str) -> TurnResult | None:
-        """Prepare prompt, stream response with Rich Live, and record turn state."""
-        expanded = expand_shortcodes(prompt)
-        line, was_multiline, was_truncated = prepare_serial_line(expanded)
-        if not line.strip():
-            return None
-
-        if was_multiline:
-            self.console.print(
-                "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
-            )
-        if was_truncated:
-            self.console.print(
-                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
-            )
-
-        self.last_prompt = prompt
-        self.prompt_history.append(prompt)
-
+    def _stream_turn(self, line: str, history_prompt: str) -> tuple[TurnResult, str, str]:
+        """Stream one serial line inside Rich Live and update turn metrics/history."""
         initial_group = render_turn_group("", "", False, self.raw_mode, None)
         with Live(
             initial_group,
@@ -358,17 +373,12 @@ class AiosReplApp:
         self.last_latency_s = result.elapsed_s
         self.last_answer = ans_txt or final_display
 
-        cmd = line.strip()
-        if cmd == "/think":
-            self.think_mode = True
-        elif cmd == "/nothink":
-            self.think_mode = False
-        elif cmd in {"/clear", "/new", "/reset"}:
-            self.ctx_used = 0
+        if "[chat] context full, resetting KV-cache" in result.raw_text:
+            self.tools_primed = False
 
         self.history_turns.append(
             {
-                "prompt": prompt,
+                "prompt": history_prompt,
                 "sent_line": line,
                 "answer": final_display,
                 "elapsed_s": round(result.elapsed_s, 3),
@@ -387,6 +397,191 @@ class AiosReplApp:
                 ),
             }
         )
+        return result, ans_txt, final_display
+
+    def _print_tool_call(self, call: ToolCall) -> None:
+        args_json = json.dumps(call.arguments, ensure_ascii=False, indent=2)
+        self.console.print(
+            Panel(
+                Text(args_json, style="cyan"),
+                title=f"🔧 Tool Call: {call.name}",
+                title_align="left",
+                border_style="yellow",
+                padding=(0, 1),
+            )
+        )
+
+    def _print_tool_result(self, result: ToolResult, title: str | None = None) -> None:
+        heading = title or (f"✅ Tool Result: {result.name}" if result.ok else f"❌ Tool Error: {result.name}")
+        border = "green" if result.ok else "red"
+        self.console.print(
+            Panel(
+                Text(result.output),
+                title=heading,
+                title_align="left",
+                border_style=border,
+                padding=(0, 1),
+            )
+        )
+
+    def _confirm_tool_call(self, call: ToolCall, confirm_tool_fn=None) -> bool:
+        if confirm_tool_fn is not None:
+            answer = str(confirm_tool_fn(call))
+        else:
+            answer = input(f"Spustit {call.name}? [y/N/a(lways)]: ")
+        choice = answer.strip().lower()
+        if choice in {"a", "always"}:
+            self.auto_approve = True
+            return True
+        return choice in {"y", "yes"}
+
+    def _handle_tools_command(self, arg: str) -> None:
+        sub = arg.strip().lower()
+        if sub == "on":
+            self.tools_enabled = True
+            self.console.print("[green]Lokální nástroje zapnuty.[/green]")
+            return
+        if sub == "off":
+            self.tools_enabled = False
+            self.tools_primed = False
+            self.console.print("[yellow]Lokální nástroje vypnuty.[/yellow]")
+            return
+        if sub == "auto":
+            self.tools_enabled = True
+            self.auto_approve = True
+            self.console.print("[green]Lokální nástroje: AUTO-APPROVE zapnuto.[/green]")
+            return
+        if sub == "ask":
+            self.auto_approve = False
+            self.console.print("[cyan]Lokální nástroje: vyžadovat potvrzení pro mutující akce.[/cyan]")
+            return
+        if sub in {"", "list"}:
+            state = "OFF" if not self.tools_enabled else ("AUTO" if self.auto_approve else "ASK")
+            self.console.print(
+                f"[cyan]Tools: {state}[/cyan] · primed={self.tools_primed} · cwd={self.tool_executor.cwd}"
+            )
+            table = Table(title="Lokální nástroje", border_style="cyan", show_lines=False)
+            table.add_column("Nástroj", style="bold cyan", no_wrap=True)
+            table.add_column("Režim", style="magenta", no_wrap=True)
+            table.add_column("Signatura", style="white")
+            table.add_column("Popis", style="dim")
+            for spec in TOOL_SPECS.values():
+                table.add_row(
+                    spec.name,
+                    "mutating" if spec.mutating else "read-only",
+                    spec.signature,
+                    spec.description,
+                )
+            self.console.print(table)
+            return
+        self.console.print("[yellow]Použití: /tools [on|off|auto|ask|list][/yellow]")
+
+    def _handle_cwd_command(self, arg: str) -> None:
+        if not arg:
+            self.console.print(f"[cyan]CWD: {self.tool_executor.cwd}[/cyan]")
+            return
+        candidate = Path(arg.strip('"').strip("'"))
+        target = candidate.resolve() if candidate.is_absolute() else (self.tool_executor.cwd / candidate).resolve()
+        if not target.is_dir():
+            self.console.print(f"[red]Adresář nenalezen: {target}[/red]")
+            return
+        self.tool_executor.cwd = target
+        self.console.print(f"[green]CWD nastaven na: {target}[/green]")
+
+    def _handle_ps_command(self, cmd: str, arg: str) -> None:
+        if not arg:
+            self.console.print("[yellow]Použití: /ps <příkaz> (nebo /ps! <příkaz> pro předání modelu)[/yellow]")
+            return
+        res = self.tool_executor.execute(ToolCall(name="powershell", arguments={"command": arg}))
+        self._print_tool_result(
+            res,
+            title="✅ PowerShell" if res.ok else "❌ PowerShell",
+        )
+        if cmd == "/ps!":
+            self.send_and_render(format_tool_result_for_model(res))
+
+    def _handle_read_command(self, arg: str) -> None:
+        if not arg:
+            self.console.print("[yellow]Použití: /read <cesta>[/yellow]")
+            return
+        path_arg = arg.strip('"').strip("'")
+        res = self.tool_executor.execute(ToolCall(name="read_file", arguments={"path": path_arg}))
+        self._print_tool_result(
+            res,
+            title=f"📄 {path_arg}" if res.ok else f"❌ read_file: {path_arg}",
+        )
+
+    def send_and_render(self, prompt: str, confirm_tool_fn=None) -> TurnResult | None:
+        """Prepare prompt, stream response with Rich Live, run tool loop, and record state."""
+        expanded = expand_shortcodes(prompt)
+        stripped = expanded.strip()
+        if not stripped:
+            return None
+
+        cmd_token = stripped.split(maxsplit=1)[0].lower()
+        is_remote_cmd = cmd_token in _REMOTE_OS_COMMANDS
+
+        will_prime = self.tools_enabled and not self.tools_primed and not is_remote_cmd
+        wire_source = f"{build_tool_primer()} User: {expanded}" if will_prime else expanded
+
+        line, was_multiline, was_truncated = prepare_serial_line(wire_source)
+        if not line.strip():
+            return None
+
+        if will_prime:
+            self.tools_primed = True
+
+        if was_multiline:
+            self.console.print(
+                "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
+            )
+        if was_truncated:
+            self.console.print(
+                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+            )
+
+        self.last_prompt = prompt
+        self.prompt_history.append(prompt)
+
+        result, ans_txt, _ = self._stream_turn(line, history_prompt=prompt)
+
+        cmd = stripped
+        if cmd == "/think":
+            self.think_mode = True
+        elif cmd == "/nothink":
+            self.think_mode = False
+        elif cmd in {"/clear", "/new", "/reset"}:
+            self.ctx_used = 0
+            self.tools_primed = False
+        elif cmd == "/bench":
+            self.tools_primed = False
+
+        if self.tools_enabled and not is_remote_cmd:
+            tool_calls = parse_tool_calls(ans_txt)
+            steps = 0
+            while tool_calls and steps < self.max_tool_steps:
+                steps += 1
+                call = tool_calls[0]
+                self._print_tool_call(call)
+
+                spec = TOOL_SPECS[call.name]
+                if spec.mutating and not self.auto_approve:
+                    if self._confirm_tool_call(call, confirm_tool_fn=confirm_tool_fn):
+                        res = self.tool_executor.execute(call)
+                    else:
+                        res = ToolResult(name=call.name, ok=False, output="Denied by user")
+                else:
+                    res = self.tool_executor.execute(call)
+
+                self._print_tool_result(res)
+                followup_prompt = format_tool_result_for_model(res)
+                followup_line, _, _ = prepare_serial_line(followup_prompt)
+                result, ans_txt, _ = self._stream_turn(
+                    followup_line,
+                    history_prompt=followup_prompt,
+                )
+                tool_calls = parse_tool_calls(ans_txt)
+
         return result
 
     def handle_input(self, raw_input: str, confirm_fn=None) -> bool:
@@ -405,6 +600,22 @@ class AiosReplApp:
 
         if cmd == "/help":
             self._render_help_table()
+            return True
+
+        if cmd == "/tools":
+            self._handle_tools_command(arg)
+            return True
+
+        if cmd == "/cwd":
+            self._handle_cwd_command(arg)
+            return True
+
+        if cmd in {"/ps", "/ps!"}:
+            self._handle_ps_command(cmd, arg)
+            return True
+
+        if cmd == "/read":
+            self._handle_read_command(arg)
             return True
 
         if cmd == "/raw":
@@ -474,10 +685,12 @@ class AiosReplApp:
             except Exception as exc:
                 self.vm_status_str = f"error: {exc}"
             lat = f"{self.last_latency_s:.2f}s" if self.last_latency_s is not None else "n/a"
+            tools_state = "OFF" if not self.tools_enabled else ("AUTO" if self.auto_approve else "ASK")
             self.console.print(
                 f"[cyan]VM {self.transport.vmid}@{self.transport.host}[/cyan] · "
                 f"{self.vm_status_str} · ctx={self.ctx_used}/{self.ctx_max} · "
                 f"think={'ON' if self.think_mode else 'OFF'} · "
+                f"tools={tools_state} · "
                 f"view={'RAW' if self.raw_mode else 'MD'} · last={lat}"
             )
             return True
@@ -532,6 +745,11 @@ class AiosReplApp:
         byte_len = len(prepare_serial_line(expand_shortcodes(buffer_text))[0].encode("utf-8"))
         mode_think = "THINK" if self.think_mode else "DIRECT"
         mode_view = "RAW" if self.raw_mode else "MD"
+        mode_tools = (
+            "TOOLS:OFF"
+            if not self.tools_enabled
+            else ("TOOLS:AUTO" if self.auto_approve else "TOOLS:ASK")
+        )
         hint = (
             "Enter=odeslat · Shift+Enter/Ctrl+J=nový řádek"
             if self.submit_with_enter_ref[0]
@@ -540,7 +758,7 @@ class AiosReplApp:
         return HTML(
             f" <b>VM {self.transport.vmid}@{self.transport.host}</b> | "
             f"ctx {self.ctx_used}/{self.ctx_max} | "
-            f"{mode_think} | {mode_view} | "
+            f"{mode_think} | {mode_view} | {mode_tools} | "
             f"{byte_len} B/1023 | {hint} "
         )
 
