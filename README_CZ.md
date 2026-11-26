@@ -7,6 +7,7 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
 - Přepínač v [llm.asm/Makefile](llm.asm/Makefile): `AVX1 ?= 1` (`-DAVX1_ONLY=$(AVX1)`), při `AVX1=0` zůstává původní AVX2+FMA kód netknutý.
 - [llm.asm/02-baremetal-os/boot.asm](llm.asm/02-baremetal-os/boot.asm): V režimu `AVX1_ONLY=1` kontroluje CPUID leaf 1 `ECX` pro `SSSE3 | SSE4.1 | XSAVE | AVX | F16C` místo FMA a leaf 7 AVX2.
 - [llm.asm/02-baremetal-os/kernel.asm](llm.asm/02-baremetal-os/kernel.asm): Zobrazuje `(AVX1+F16C, <MHz>)` v boot banneru.
+- [llm.asm/02-baremetal-os/drivers.asm](llm.asm/02-baremetal-os/drivers.asm): Na COM1 (`serial_putc`) převádí `\n` na `\r\n`, takže `qm terminal` přes Windows Terminal / PowerShell SSH odřádkovává čistě bez schodů.
 - [llm.asm/shared/math.asm](llm.asm/shared/math.asm): Náhrada FMA za `vmul* + vadd*/vsub*`, 128bitový `xmm` split pro integer operace v `fast_expf_avx2` a `argmax_f32`, memory-source `vbroadcastss` v `silu_mul_avx2` a `vshufps + vinsertf128` místo registrového `vbroadcastss`.
 - [llm.asm/shared/matmul.asm](llm.asm/shared/matmul.asm): Port `dequant_row_q8_0`, `quantize_x_q8_0`, `matmul_q8_0_range` (`FAST_Q8=1` i `FAST_Q8=0`), `dot_f32_avx2` a `saxpy_f32_avx2` na AVX1 FP32 + 128bit SSSE3/SSE4.1 + nativní `F16C` (`vcvtph2ps`).
 
@@ -41,3 +42,6 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
   ```
   *(Po připojení případně stiskni Enter pro zobrazení `asm-llm>`; odpojení přes `Ctrl+O`.)*
 - **Příkazy konzole:** `/bench`, `/think`, `/nothink`, `/clear`, `/help`, `/halt`.
+
+## Studie využití větší RAM a větších modelů
+- Podrobná analýza paměťové propustnosti DDR3-800 na `10.0.1.63`, mapování >4 GiB RAM pomocí 1 GiB huge pages, akcelerace přes 2-socket NUMA + `Q4_0` a odhady `tok/s` pro `Qwen3-1.7B/4B/8B/14B` a `Qwen3-30B-A3B` MoE jsou v [docs/memory_and_scaling_study.md](docs/memory_and_scaling_study.md).

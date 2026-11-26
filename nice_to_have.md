@@ -1,6 +1,7 @@
 # Nice to Have (Budoucí vylepšení)
 
 - **Rozšíření paměťové mapy nad 4 GiB v `boot.asm` a `runtime.asm`:**
+  - Viz podrobná technická analýza a odhady výkonu v [docs/memory_and_scaling_study.md](docs/memory_and_scaling_study.md).
   - Aktuálně `boot.asm` mapuje identity huge-page tabulkami jen prvních `4 GiB` (`0..4 GiB`) a `runtime.asm` omezuje alokátor pod `0xF0000000` (efektivně max `3 GiB` RAM na QEMU `pc` kvůli PCI MMIO oknu).
   - Rozšíření na 64bitové stránkování pro např. `8–64 GiB` by umožnilo spouštět větší kvantované modely nebo výrazně delší kontext (`ctx=16384+`).
 - **NUMA-aware SMP paralelismus pro dual-socket Xeon E5-2420 v2:**

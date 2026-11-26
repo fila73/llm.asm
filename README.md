@@ -7,6 +7,7 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
 - Compile-time toggle in [llm.asm/Makefile](llm.asm/Makefile): `AVX1 ?= 1` (`-DAVX1_ONLY=$(AVX1)`), preserving `AVX1=0` upstream AVX2+FMA behavior.
 - [llm.asm/02-baremetal-os/boot.asm](llm.asm/02-baremetal-os/boot.asm): Under `AVX1_ONLY=1`, checks CPUID leaf 1 `ECX` for `SSSE3 | SSE4.1 | XSAVE | AVX | F16C` instead of requiring FMA or leaf 7 AVX2.
 - [llm.asm/02-baremetal-os/kernel.asm](llm.asm/02-baremetal-os/kernel.asm): Reports `(AVX1+F16C, <MHz>)` in the boot banner.
+- [llm.asm/02-baremetal-os/drivers.asm](llm.asm/02-baremetal-os/drivers.asm): Emits `\r\n` on COM1 (`serial_putc`) so `qm terminal` / Windows Terminal SSH renders newlines cleanly without staircase indentation.
 - [llm.asm/shared/math.asm](llm.asm/shared/math.asm): Replaces FMA (`vfmadd*`/`vfnmadd*`) with `vmul* + vadd*/vsub*`, replaces 256-bit AVX2 integer ops (`vpbroadcastd`/`vpaddd`/`vpslld` in `fast_expf_avx2` and `argmax_f32`) with 128-bit `xmm` splits, replaces `vpbroadcastd` in `silu_mul_avx2` with AVX1 memory-source `vbroadcastss`, and replaces register-source `vbroadcastss ymm, xmm` with `vshufps` + `vinsertf128`.
 - [llm.asm/shared/matmul.asm](llm.asm/shared/matmul.asm): Ports `dequant_row_q8_0`, `quantize_x_q8_0`, `matmul_q8_0_range` (`FAST_Q8=1` and `FAST_Q8=0`), `dot_f32_avx2`, and `saxpy_f32_avx2` to AVX1 256-bit FP32 + 128-bit SSSE3/SSE4.1 (`vpabsb`/`vpsignb`/`vpmaddubsw`/`vpmaddwd`/`vpmovsxbd`) + native `F16C` (`vcvtph2ps`), keeping linear 128-bit packing without `vpermd`.
 
@@ -41,3 +42,6 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
   ```
   *(Press Enter if the `asm-llm>` prompt isn't visible yet; press `Ctrl+O` to detach from `qm terminal`.)*
 - **Built-in REPL commands:** `/bench`, `/think`, `/nothink`, `/clear`, `/help`, `/halt`.
+
+## Memory & Larger-Model Scaling Study
+- See [docs/memory_and_scaling_study.md](docs/memory_and_scaling_study.md) for the full analysis of DDR3-800 bandwidth on `10.0.1.63`, >4 GiB `1 GiB` huge-page mapping, `Q4_0` + 2-socket NUMA acceleration, NVDIMM/VirtIO-blk loading, and estimated `tok/s` for `Qwen3-1.7B/4B/8B/14B` and `Qwen3-30B-A3B` MoE.

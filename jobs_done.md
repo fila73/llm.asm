@@ -22,3 +22,6 @@
    - Vytvořena a spuštěna bezdisková VM `250` (`0.00 GB` disk, `6` jader, `3072 MiB` RAM, `--balloon 0`, `--cpu host`, `virtio-scsi-pci`, `vga std`, `serial0 socket`).
    - Ověřena živá sériová konzole (`/bench`: `11.92 tok/s` decode; prompt o hlavním městě ČR: `"The capital of the Czech Republic is Prague."`, `12.33 tok/s`; `/clear` -> `ctx=0/2048`).
    - Odstraněn dočasný kontejner `CT 251` i dočasné soubory v `/tmp` na `10.0.1.63`.
+6. **Oprava `\r\n` na COM1 & technická studie:**
+   - Opraveno `serial_putc` v `02-baremetal-os/drivers.asm` (emituje `\r\n` pro raw terminály jako `qm terminal` ve Windows Terminálu), ISO přebuilděno a znovu nasazeno na VM `250`.
+   - Sepsána analýza využití >3 GiB RAM, delšího kontextu a větších modelů (`1.7B`–`30B-A3B MoE`) v `docs/memory_and_scaling_study.md`.
