@@ -69,6 +69,30 @@ def test_parse_tool_calls_fallbacks_aliases_and_filtering() -> None:
     assert len(parse_tool_calls(unknown, allowed_names={"rm_rf"})) == 1
 
 
+def test_parse_tool_calls_flat_and_stringified_args() -> None:
+    flat_tag = '<tool_call>{"name":"write_file","path":"pokus.txt","content":"Haiku o tom, jak umírá podzim."}</tool_call>'
+    calls = parse_tool_calls(flat_tag)
+    assert len(calls) == 1
+    assert calls[0].name == "write_file"
+    assert calls[0].arguments == {
+        "path": "pokus.txt",
+        "content": "Haiku o tom, jak umírá podzim.",
+    }
+
+    flat_bare = 'Calling {"name":"write_file","path":"a.txt","content":"hi"} now.'
+    calls_bare = parse_tool_calls(flat_bare)
+    assert len(calls_bare) == 1
+    assert calls_bare[0].arguments == {"path": "a.txt", "content": "hi"}
+
+    # Bare JSON without any arguments should still be ignored to avoid false positives.
+    assert parse_tool_calls('Example: {"name":"list_dir"}') == []
+
+    stringified = '<tool_call>{"name":"read_file","arguments":"{\\"path\\":\\"README.md\\"}"}</tool_call>'
+    calls_str = parse_tool_calls(stringified)
+    assert len(calls_str) == 1
+    assert calls_str[0].arguments == {"path": "README.md"}
+
+
 def test_tool_executor_files_and_dirs(tmp_path: Path) -> None:
     executor = ToolExecutor(cwd=tmp_path, max_result_bytes=120)
 

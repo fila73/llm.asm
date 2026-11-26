@@ -154,10 +154,21 @@ def _extract_call_from_obj(
             has_args_key = True
             break
 
-    if not has_args_key:
-        if require_explicit_args:
+    if has_args_key:
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                return None
+    else:
+        flat_args = {
+            k: v
+            for k, v in obj.items()
+            if k not in {"name", "tool", "function", "arguments", "args", "params"}
+        }
+        if require_explicit_args and not flat_args:
             return None
-        raw_args = {}
+        raw_args = flat_args
     if not isinstance(raw_args, dict):
         return None
 
