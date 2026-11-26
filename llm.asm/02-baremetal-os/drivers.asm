@@ -72,6 +72,18 @@ serial_init:
 ; Actually let's follow clean reg discipline: input in dil OR al; provide serial_putc(al)
 ; Wait: boot.asm calls `mov al, 10; call serial_putc`, so take byte in AL and preserve rdi/rsi/rcx!
 serial_putc:
+    cmp     al, 10                      ; '\n' -> emit '\r' first for raw serial terminals
+    jne     .emit_raw
+    mov     dx, COM1_LSR
+.wait_cr:
+    in      al, dx
+    test    al, 0x20                    ; THRE (Transmit Holding Register Empty)
+    jz      .wait_cr
+    mov     dx, COM1_PORT
+    mov     al, 13                      ; '\r'
+    out     dx, al
+    mov     al, 10                      ; restore '\n'
+.emit_raw:
     mov     r8b, al
     mov     dx, COM1_LSR
 .wait:
