@@ -30,7 +30,8 @@
    - Nainstalován font **Obel Mono** (20 TTF řezů do `%LOCALAPPDATA%\Microsoft\Windows\Fonts` + Windows registry + zálohovaný profil `AIOS CLI` ve Windows Terminálu).
    - Implementován víceřádkový editor (U/D/L/R kurzory, `Shift+Enter` / `Ctrl+J` / `Alt+Enter` nový řádek), živý streaming Markdown + `<think>` panel, `:emoji:` shortcodes s Tab našeptávačem, historie, `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/clear`.
    - Ověřeno 15 unit testy (`pytest`) i živým dotazem proti VM `250`.
-8. **Lokální tool calling v `aios-cli`:**
-   - Implementován modul `cli/aios_cli/tools.py` (`read_file`, `write_file`, `list_dir`, `powershell`), tolerantní `<tool_call>` parser pro Qwen3-0.6B, UTF-8 bezpečný truncation a potvrzování mutujících akcí (`[y/N/a(lways)]`).
-   - Propojeno s `app.py` (`send_and_render` tool smyčka, `/tools`, `/cwd`, `/ps`, `/ps!`, `/read`) a `__main__.py` (`--no-tools`, `--auto-approve`, `--cwd`).
-   - Ověřeno 26 unit testy (`pytest`: `test_cli.py` + `test_tools.py`) i živě proti VM `250`.
+8. **Lokální tool calling + vícekolové workflow v `aios-cli`:**
+   - Implementován modul `cli/aios_cli/tools.py` (`read_file`, `write_file`, `list_dir`, `search_text`, `powershell`), tolerantní `<tool_call>` parser pro Qwen3-0.6B, UTF-8 bezpečný truncation a potvrzování mutujících akcí (`[y/N/a(lways)]`).
+   - Implementováno vícekolové workflow v `cli/aios_cli/workflow.py` (`detect_task_hints` → spuštění toolu → deterministická + LLM sanity kontrola → automatický retry až 3× s auto-`/clear` při plném kontextu).
+   - Propojeno s `app.py` (`/tools`, `/workflow`, `/cwd`, `/ps`, `/ps!`, `/read`) a `__main__.py` (`--no-tools`, `--auto-approve`, `--cwd`, `--workflow`, `--max-retries`).
+   - Ověřeno 36 unit testy (`pytest`: `test_cli.py` + `test_tools.py` + `test_workflow.py`) i živě proti VM `250`.

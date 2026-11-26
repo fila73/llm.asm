@@ -46,7 +46,7 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
     .\aios.ps1 --once "Vysvětli CPU cache jednou větou :rocket:"
     ```
   - Ovládání: šipky `Nahoru`/`Dolů`/`Doleva`/`Doprava` v rámci celého promptu, nový řádek přes `Shift+Enter` / `Ctrl+J` / `Alt+Enter`, odeslání přes `Enter` (`/multiline` přepíná režim), Tab našeptávač pro `/příkazy` a `:emoji:`, dále `/copy`, `/copy code`, `/save`, `/export`, `/file`, `/raw`, `/retry`, `/status`, `/bench`, `/think`, `/nothink`, `/clear`.
-  - **Lokální tool calling (`read_file`, `write_file`, `list_dir`, `powershell`):** Zapnuto výchozím nastavením (`--no-tools` vypne, `--auto-approve` přeskočí potvrzení `[y/N/a]` pro `write_file`/`powershell`, `--cwd <cesta>` nastaví pracovní adresář). Navíc přímé příkazy `/tools [on|off|auto|ask|list]`, `/cwd [cesta]`, `/ps <příkaz>` (`/ps! <příkaz>` pošle výstup i modelu) a `/read <cesta>`.
+  - **Lokální tool calling (`read_file`, `write_file`, `list_dir`, `search_text`, `powershell`) + vícekolové workflow:** Zapnuto výchozím nastavením (`--no-tools` vypne, `--auto-approve` přeskočí potvrzení `[y/N/a]` pro `write_file`/`powershell`, `--cwd <cesta>` nastaví pracovní adresář, `--workflow on|fast|off`, `--max-retries 3`). Automaticky detekuje úkol, napoví vhodný tool, provede deterministickou i LLM kontrolu (sanity check) a při selhání/halucinaci zkusí úkol až 3× znovu (s auto-`/clear` při plném kontextu). Přímé příkazy: `/tools [on|off|auto|ask|list]`, `/workflow [on|fast|off|status]`, `/cwd [cesta]`, `/ps <příkaz>` (`/ps! <příkaz>` pošle výstup i modelu) a `/read <cesta>`.
 - **Proxmox Web UI:** `https://10.0.1.63:8006` -> VM `250 (asm-llm-os)` -> **Console** (noVNC 80×25 VGA + PS/2 klávesnice).
 - **Sériový terminál přes SSH:**
   ```bash
