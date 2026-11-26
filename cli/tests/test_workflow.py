@@ -173,6 +173,16 @@ def test_deterministic_sanity_check() -> None:
         False,
         "echoed user question",
     )
+    assert deterministic_sanity_check(
+        "Napiš haiku",
+        "Retry 2: Previous attempt failed",
+        [],
+        hints_chat,
+        sent_prompt="Retry 2: Previous attempt failed",
+    ) == (
+        False,
+        "echoed prompt",
+    )
     assert deterministic_sanity_check("p", "Probably 5.", [], hints_tool) == (
         False,
         "missing required tool call",
@@ -216,7 +226,24 @@ def test_llm_sanity_prompt_and_verdict_parsing() -> None:
         2,
     )
     assert "\n" not in retry_line
-    assert retry_line.startswith("Retry 2: Previous attempt failed (fabricated tool output).")
+    assert not retry_line.startswith("Retry ")
+    assert retry_line.startswith("Correction (fabricated tool output):")
+
+    write_retry = build_retry_prompt(
+        "Napiš haiku a zapiš ho do haiku.txt",
+        "missing required tool call",
+        TaskHints(
+            needs_tool=True,
+            referenced_files=[],
+            suggested_tool_hint="Hint: use write_file(path,content).",
+            target_tool="write_file",
+            target_file="haiku.txt",
+        ),
+        2,
+        previous_answer="Listí padá tmou\nStudený vítr vane\nPodzim usíná",
+    )
+    assert "Save the text above to haiku.txt now." in write_retry
+    assert '"path": "haiku.txt"' in write_retry
 
 
 def test_workflow_catches_hallucinated_tool_result_and_retries(tmp_path: Path) -> None:
@@ -239,7 +266,8 @@ def test_workflow_catches_hallucinated_tool_result_and_retries(tmp_path: Path) -
     assert "0krát" in result.answer
     assert len(transport.sent_lines) == 5
     assert transport.sent_lines[1] == "/clear"
-    assert "Retry 2: Previous attempt failed (fabricated tool output)." in transport.sent_lines[2]
+    assert transport.sent_lines[2].startswith("Local tools:")
+    assert "Correction (fabricated tool output):" in transport.sent_lines[2]
     assert "<tool_response>[search_text ok]" in transport.sent_lines[3]
     assert "matches=0" in transport.sent_lines[3]
     assert transport.sent_lines[4].startswith("Sanity check:")
@@ -271,8 +299,8 @@ def test_workflow_llm_sanity_retry_up_to_max_retries(tmp_path: Path) -> None:
     assert result is not None
     assert result.answer == "There is 1 match."
     assert len(transport.sent_lines) == 9
-    assert "Retry 2:" in transport.sent_lines[3]
-    assert "Retry 3:" in transport.sent_lines[6]
+    assert "Correction (wrong number):" in transport.sent_lines[3]
+    assert "Correction (still wrong number):" in transport.sent_lines[6]
     output = buf.getvalue()
     assert "Sanity check: RETRY (wrong number)" in output
     assert "Sanity check: OK" in output
@@ -298,7 +326,7 @@ def test_workflow_auto_clear_when_ctx_over_1100_before_retry(tmp_path: Path) -> 
     # Sent lines: [attempt1, "/clear", attempt2 (re-primed), tool_response, sanity_check]
     assert transport.sent_lines[1] == "/clear"
     assert "Local tools:" in transport.sent_lines[2]
-    assert "Retry 2:" in transport.sent_lines[2]
+    assert "Call search_text now" in transport.sent_lines[2]
 
 
 def test_workflow_pure_chat_does_not_inject_tool_primer(tmp_path: Path) -> None:
@@ -329,7 +357,29 @@ def test_workflow_clears_kv_cache_on_poisoned_tool_call_placeholder(tmp_path: Pa
     assert result.answer == "Soubor obsahuje: obsah"
     assert transport.sent_lines[1] == "/clear"
     assert "Local tools:" in transport.sent_lines[2]
-    assert "Retry 2:" in transport.sent_lines[2]
+    assert "Correction (unexecuted tool_call in answer):" in transport.sent_lines[2]
+
+
+def test_workflow_compose_then_write_file_two_step(tmp_path: Path) -> None:
+    app, transport, _ = _make_workflow_app(tmp_path, workflow_mode="on", auto_approve=True, max_retries=3)
+    transport.canned_responses = [
+        # Attempt 1: model writes the haiku in prose without calling write_file
+        "Listí padá tmou\nStudený vítr vane\nPodzim usíná",
+        # Attempt 2: direct save imperative -> model calls write_file preserving newlines
+        '<tool_call>{"name":"write_file","arguments":{"path":"haiku.txt","content":"Listí padá tmou\\nStudený vítr vane\\nPodzim usíná"}}</tool_call>',
+        "Haiku bylo uloženo do haiku.txt.",
+        "OK",
+    ]
+
+    result = app.send_and_render(
+        "Napiš haiku, česky. Dle pravidel Haiku, o tom jak umírá podzim a zapiš ho do souboru haiku.txt"
+    )
+    assert result is not None
+    assert "haiku.txt" in result.answer
+    assert "/clear" not in transport.sent_lines
+    assert "Save the text above to haiku.txt now." in transport.sent_lines[1]
+    saved = (tmp_path / "haiku.txt").read_text(encoding="utf-8")
+    assert saved.splitlines() == ["Listí padá tmou", "Studený vítr vane", "Podzim usíná"]
 
 
 def test_workflow_command_toolbar_status_and_cli_flags(tmp_path: Path) -> None:

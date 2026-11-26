@@ -695,7 +695,7 @@ class AiosReplApp:
             )
 
             ok, reason = deterministic_sanity_check(
-                expanded, ans_txt, attempt_tools, hints
+                expanded, ans_txt, attempt_tools, hints, sent_prompt=line
             )
             if ok and self.workflow_mode == "on" and attempt_tools:
                 ok, reason = self._run_llm_sanity_check(
@@ -716,13 +716,21 @@ class AiosReplApp:
                     f"[yellow]🔄 Pokus {attempt}/{self.max_retries} neprošel ({reason}) — zkouším znovu...[/yellow]"
                 )
                 if (
-                    reason in {"fabricated tool output", "unexecuted tool_call in answer"}
+                    reason
+                    in {
+                        "fabricated tool output",
+                        "unexecuted tool_call in answer",
+                        "echoed user question",
+                        "echoed prompt",
+                    }
                     or self.ctx_used > 1100
                 ):
                     self.transport.send_line("/clear")
                     self.ctx_used = 0
                     self.tools_primed = False
-                next_body = build_retry_prompt(expanded, reason, hints, attempt + 1)
+                next_body = build_retry_prompt(
+                    expanded, reason, hints, attempt + 1, previous_answer=ans_txt
+                )
 
         return result
 

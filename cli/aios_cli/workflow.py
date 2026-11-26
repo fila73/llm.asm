@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 from .markdown_view import split_think_and_answer
 from .tools import ToolCall, ToolResult, truncate_utf8
 
-_INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+_FILENAME_RE = re.compile(
+    r"\b([\w./-]+\.(?:txt|md|py|json|ps1|sh|asm|c|h|csv|log|yml|yaml|toml))\b",
+    re.IGNORECASE,
+)
+
+_INTENT_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (
         (
             "kolikrát",
@@ -23,6 +29,7 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "how many times",
             "count of",
         ),
+        "search_text",
         "Hint: use search_text(path,pattern) or powershell.",
     ),
     (
@@ -34,6 +41,7 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "how many lines",
             "line count",
         ),
+        "read_file",
         "Hint: use powershell or read_file(path).",
     ),
     (
@@ -46,6 +54,7 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "create file",
             "write to",
         ),
+        "write_file",
         "Hint: use write_file(path,content) and put the actual requested text inside content.",
     ),
     (
@@ -60,6 +69,7 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "adresar",
             "directory",
         ),
+        "list_dir",
         "Hint: use list_dir(path).",
     ),
     (
@@ -72,6 +82,7 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
             "run command",
             "execute",
         ),
+        "powershell",
         "Hint: use powershell(command).",
     ),
 )
@@ -84,6 +95,8 @@ class TaskHints:
     needs_tool: bool
     referenced_files: list[str]
     suggested_tool_hint: str
+    target_tool: str = ""
+    target_file: str = ""
 
 
 def detect_task_hints(prompt: str, cwd: Path) -> TaskHints:
@@ -102,12 +115,17 @@ def detect_task_hints(prompt: str, cwd: Path) -> TaskHints:
             if entry.name.lower() in lower_prompt:
                 referenced_files.append(entry.name)
 
-    for keywords, hint in _INTENT_RULES:
+    extracted_files = [m.group(1) for m in _FILENAME_RE.finditer(prompt)]
+    target_file = referenced_files[0] if referenced_files else (extracted_files[0] if extracted_files else "")
+
+    for keywords, tool_name, hint in _INTENT_RULES:
         if any(kw in lower_prompt for kw in keywords):
             return TaskHints(
                 needs_tool=True,
                 referenced_files=referenced_files,
                 suggested_tool_hint=hint,
+                target_tool=tool_name,
+                target_file=target_file,
             )
 
     if referenced_files:
@@ -115,12 +133,16 @@ def detect_task_hints(prompt: str, cwd: Path) -> TaskHints:
             needs_tool=True,
             referenced_files=referenced_files,
             suggested_tool_hint="Hint: use read_file(path) or search_text(path,pattern).",
+            target_tool="read_file",
+            target_file=target_file,
         )
 
     return TaskHints(
         needs_tool=False,
         referenced_files=[],
         suggested_tool_hint="",
+        target_tool="",
+        target_file="",
     )
 
 
@@ -129,6 +151,7 @@ def deterministic_sanity_check(
     answer: str,
     tool_history: list[tuple[ToolCall, ToolResult]],
     hints: TaskHints,
+    sent_prompt: str = "",
 ) -> tuple[bool, str]:
     """Run fast deterministic checks on candidate answer and tool execution history."""
     if "<tool_response" in answer or "TOOL_RESULT (" in answer:
@@ -137,13 +160,16 @@ def deterministic_sanity_check(
         return False, "unexecuted tool_call in answer"
     if hints.needs_tool and not tool_history:
         return False, "missing required tool call"
-    if not answer.strip():
+    stripped = answer.strip()
+    if not stripped:
         return False, "empty answer"
-    if (
-        answer.strip().rstrip("?!.").lower()
-        == prompt.strip().rstrip("?!.").lower()
-    ):
+    norm_ans = stripped.rstrip("?!.").lower()
+    if norm_ans == prompt.strip().rstrip("?!.").lower():
         return False, "echoed user question"
+    if sent_prompt and norm_ans == sent_prompt.strip().rstrip("?!.").lower():
+        return False, "echoed prompt"
+    if stripped.startswith(("Retry ", "Correction (")):
+        return False, "echoed prompt"
     if (
         tool_history
         and not tool_history[-1][1].ok
@@ -195,16 +221,35 @@ def build_retry_prompt(
     failure_reason: str,
     hints: TaskHints,
     attempt: int,
+    previous_answer: str = "",
 ) -> str:
-    """Build a compact single-line retry prompt with failure feedback and tool hint."""
+    """Build a direct imperative retry prompt that Qwen3-0.6B won't echo verbatim."""
     clean_user = _normalize_single_line(user_prompt)
     clean_reason = _normalize_single_line(failure_reason)
-    if hints.suggested_tool_hint:
-        return (
-            f"Retry {attempt}: Previous attempt failed ({clean_reason}). "
-            f"{hints.suggested_tool_hint} Original task: {clean_user}"
-        ).strip()
+
+    if failure_reason == "missing required tool call":
+        if hints.target_tool == "write_file" and previous_answer.strip():
+            if hints.target_file:
+                return (
+                    f"Save the text above to {hints.target_file} now. "
+                    f'Output ONLY a JSON <tool_call> for write_file with "path": "{hints.target_file}" '
+                    'and "content" containing the text.'
+                )
+            return (
+                "Save the text above to the file now. "
+                'Output ONLY a JSON <tool_call> for write_file with "path" and "content".'
+            )
+        if hints.target_tool == "search_text":
+            return f"Call search_text now using <tool_call> with path and pattern for: {clean_user}"
+        if hints.target_tool == "read_file":
+            return f"Call read_file now using <tool_call> with path for: {clean_user}"
+        if hints.target_tool == "list_dir":
+            return f'Call list_dir now using <tool_call> with path "." for: {clean_user}'
+        if hints.target_tool == "powershell":
+            return f"Call powershell now using <tool_call> with command for: {clean_user}"
+
+    hint_part = f"{hints.suggested_tool_hint} " if hints.suggested_tool_hint else ""
     return (
-        f"Retry {attempt}: Previous attempt failed ({clean_reason}). "
-        f"Original task: {clean_user}"
+        f"Correction ({clean_reason}): {hint_part}"
+        f"Output ONLY the corrected <tool_call> or final answer for: {clean_user}"
     ).strip()
