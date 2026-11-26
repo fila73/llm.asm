@@ -14,6 +14,10 @@
 
 %include "os_constants.inc"
 
+%ifndef AVX1_ONLY
+%define AVX1_ONLY 0
+%endif
+
 extern _bss_start
 extern _bss_end
 extern kernel_main
@@ -193,6 +197,14 @@ check_cpu_features:
     push    rbx
     mov     eax, 1
     cpuid
+%ifdef AVX1_ONLY
+%if AVX1_ONLY
+    ; ECX: bit 9 (SSSE3), bit 19 (SSE4.1), bit 26 (XSAVE), bit 28 (AVX), bit 29 (F16C)
+    mov     edx, (1 << 9) | (1 << 19) | (1 << 26) | (1 << 28) | (1 << 29)
+    and     ecx, edx
+    cmp     ecx, edx
+    jne     .no
+%else
     ; ECX: bit 12 (FMA), bit 26 (XSAVE), bit 28 (AVX), bit 29 (F16C)
     mov     edx, (1 << 12) | (1 << 26) | (1 << 28) | (1 << 29)
     and     ecx, edx
@@ -211,6 +223,8 @@ check_cpu_features:
     ; EBX: bit 5 (AVX2)
     test    ebx, (1 << 5)
     jz      .no
+%endif
+%endif
 
     mov     eax, 1
     pop     rbx

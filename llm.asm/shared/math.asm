@@ -22,6 +22,10 @@
 bits 64
 default rel
 
+%ifndef AVX1_ONLY
+%define AVX1_ONLY 0
+%endif
+
 section .text
 
 global fast_expf_avx2
@@ -59,6 +63,42 @@ fast_expf_avx2:
     vcvtps2dq ymm2, ymm1                ; k_i = (int32)k_f
 
     ; Cody-Waite range reduction: r = (x - k_f*ln2_hi) - k_f*ln2_lo
+%if AVX1_ONLY
+    vbroadcastss ymm4, [rel f_ln2_hi]
+    vmulps  ymm4, ymm1, ymm4
+    vsubps  ymm0, ymm0, ymm4
+    vbroadcastss ymm4, [rel f_ln2_lo]
+    vmulps  ymm4, ymm1, ymm4
+    vsubps  ymm0, ymm0, ymm4
+
+    ; Horner degree-6: 1 + r*(1 + r*(c2 + r*(c3 + r*(c4 + r*(c5 + r*c6)))))
+    vbroadcastss ymm3, [rel f_exp_c6]
+    vbroadcastss ymm4, [rel f_exp_c5]
+    vmulps  ymm3, ymm3, ymm0
+    vaddps  ymm3, ymm3, ymm4
+    vbroadcastss ymm4, [rel f_exp_c4]
+    vmulps  ymm3, ymm3, ymm0
+    vaddps  ymm3, ymm3, ymm4
+    vbroadcastss ymm4, [rel f_exp_c3]
+    vmulps  ymm3, ymm3, ymm0
+    vaddps  ymm3, ymm3, ymm4
+    vbroadcastss ymm4, [rel f_exp_c2]
+    vmulps  ymm3, ymm3, ymm0
+    vaddps  ymm3, ymm3, ymm4
+    vbroadcastss ymm4, [rel f_one]
+    vmulps  ymm3, ymm3, ymm0
+    vaddps  ymm3, ymm3, ymm4
+    vmulps  ymm3, ymm3, ymm0
+    vaddps  ymm3, ymm3, ymm4
+
+    ; Reconstruct 2^k via IEEE-754 exponent shift: (k + 127) << 23
+    vextractf128 xmm4, ymm2, 1
+    vpaddd  xmm2, xmm2, [rel i_127_4]
+    vpaddd  xmm4, xmm4, [rel i_127_4]
+    vpslld  xmm2, xmm2, 23
+    vpslld  xmm4, xmm4, 23
+    vinsertf128 ymm2, ymm2, xmm4, 1
+%else
     vbroadcastss ymm4, [rel f_ln2_hi]
     vfnmadd231ps ymm0, ymm1, ymm4
     vbroadcastss ymm4, [rel f_ln2_lo]
@@ -82,6 +122,7 @@ fast_expf_avx2:
     vpbroadcastd ymm4, [rel i_127]
     vpaddd  ymm2, ymm2, ymm4
     vpslld  ymm2, ymm2, 23
+%endif
     vmulps  ymm0, ymm3, ymm2
     vandps  ymm0, ymm0, ymm5            ; flush underflowed lanes to 0.0
     ret
@@ -90,7 +131,12 @@ fast_expf_avx2:
 ; xmm0 = fast_expf_scalar(xmm0)
 ; ----------------------------------------------------------------------------
 fast_expf_scalar:
+%if AVX1_ONLY
+    vshufps xmm0, xmm0, xmm0, 0x00
+    vinsertf128 ymm0, ymm0, xmm0, 1
+%else
     vbroadcastss ymm0, xmm0
+%endif
     call    fast_expf_avx2
     ret
 
@@ -106,6 +152,43 @@ fast_sincos_f64:
     vcvtsd2si rax, xmm1                 ; q = (int64)q_d
 
     ; r = (x - q_d * pio2_hi) - q_d * pio2_lo
+%if AVX1_ONLY
+    vmovsd  xmm2, [rel d_pio2_hi]
+    vmulsd  xmm2, xmm1, xmm2
+    vsubsd  xmm0, xmm0, xmm2
+    vmovsd  xmm2, [rel d_pio2_lo]
+    vmulsd  xmm2, xmm1, xmm2
+    vsubsd  xmm0, xmm0, xmm2            ; xmm0 = r in [-pi/4, +pi/4]
+
+    vmulsd  xmm2, xmm0, xmm0            ; xmm2 = r^2
+
+    ; sin(r) = r * (1 + r2*(s1 + r2*(s2 + r2*(s3 + r2*(s4 + r2*s5)))))
+    vmovsd  xmm3, [rel d_sin_s5]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_sin_s4]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_sin_s3]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_sin_s2]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_sin_s1]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_one]
+    vmulsd  xmm3, xmm3, xmm0            ; xmm3 = sin(r)
+
+    ; cos(r) = 1 + r2*(c1 + r2*(c2 + r2*(c3 + r2*(c4 + r2*c5))))
+    vmovsd  xmm4, [rel d_cos_c5]
+    vmulsd  xmm4, xmm4, xmm2
+    vaddsd  xmm4, xmm4, [rel d_cos_c4]
+    vmulsd  xmm4, xmm4, xmm2
+    vaddsd  xmm4, xmm4, [rel d_cos_c3]
+    vmulsd  xmm4, xmm4, xmm2
+    vaddsd  xmm4, xmm4, [rel d_cos_c2]
+    vmulsd  xmm4, xmm4, xmm2
+    vaddsd  xmm4, xmm4, [rel d_cos_c1]
+    vmulsd  xmm4, xmm4, xmm2
+    vaddsd  xmm4, xmm4, [rel d_one]     ; xmm4 = cos(r)
+%else
     vmovsd  xmm2, [rel d_pio2_hi]
     vfnmadd231sd xmm0, xmm1, xmm2
     vmovsd  xmm2, [rel d_pio2_lo]
@@ -129,6 +212,7 @@ fast_sincos_f64:
     vfmadd213sd xmm4, xmm2, [rel d_cos_c2]
     vfmadd213sd xmm4, xmm2, [rel d_cos_c1]
     vfmadd213sd xmm4, xmm2, [rel d_one] ; xmm4 = cos(r)
+%endif
 
     ; Quadrant selection based on q & 3
     and     eax, 3
@@ -201,6 +285,26 @@ log_f64:
 
     ; Horner: 1 + u^2*(1/3 + u^2*(1/5 + u^2*(1/7 + u^2*(1/9 + u^2*(1/11 + u^2/13)))))
     vmovsd  xmm3, [rel d_inv13]
+%if AVX1_ONLY
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_inv11]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_inv9]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_inv7]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_inv5]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_inv3]
+    vmulsd  xmm3, xmm3, xmm2
+    vaddsd  xmm3, xmm3, [rel d_one]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, xmm3            ; 2 * u * poly = ln(m)
+
+    vcvtsi2sd xmm4, xmm4, rcx           ; (double)e
+    vmulsd  xmm4, xmm4, [rel d_ln2_full]
+    vaddsd  xmm3, xmm3, xmm4
+%else
     vfmadd213sd xmm3, xmm2, [rel d_inv11]
     vfmadd213sd xmm3, xmm2, [rel d_inv9]
     vfmadd213sd xmm3, xmm2, [rel d_inv7]
@@ -212,6 +316,7 @@ log_f64:
 
     vcvtsi2sd xmm4, xmm4, rcx           ; (double)e
     vfmadd231sd xmm3, xmm4, [rel d_ln2_full]
+%endif
     vmovapd xmm0, xmm3
     ret
 
@@ -224,6 +329,37 @@ exp_f64:
     vroundsd xmm1, xmm1, xmm1, 0        ; k_d
     vcvtsd2si rax, xmm1                 ; k
 
+%if AVX1_ONLY
+    vmovsd  xmm2, [rel d_ln2_hi]
+    vmulsd  xmm2, xmm1, xmm2
+    vsubsd  xmm0, xmm0, xmm2
+    vmovsd  xmm2, [rel d_ln2_lo]
+    vmulsd  xmm2, xmm1, xmm2
+    vsubsd  xmm0, xmm0, xmm2            ; r in [-ln2/2, ln2/2]
+
+    ; Degree-10 Horner
+    vmovsd  xmm3, [rel d_e10]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e9]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e8]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e7]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e6]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e5]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e4]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_e3]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_half]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_one]
+    vmulsd  xmm3, xmm3, xmm0
+    vaddsd  xmm3, xmm3, [rel d_one]
+%else
     vmovsd  xmm2, [rel d_ln2_hi]
     vfnmadd231sd xmm0, xmm1, xmm2
     vmovsd  xmm2, [rel d_ln2_lo]
@@ -241,6 +377,7 @@ exp_f64:
     vfmadd213sd xmm3, xmm0, [rel d_half]
     vfmadd213sd xmm3, xmm0, [rel d_one]
     vfmadd213sd xmm3, xmm0, [rel d_one]
+%endif
 
     add     rax, 1023
     shl     rax, 52
@@ -356,9 +493,17 @@ rope_apply_avx2:
     vmovups ymm2, [rsi + rax]           ; cos
     vmovups ymm3, [rdx + rax]           ; sin
     vmulps  ymm4, ymm0, ymm2            ; x1 * cos
+%if AVX1_ONLY
+    vmulps  ymm6, ymm1, ymm3            ; x2 * sin
+    vsubps  ymm4, ymm4, ymm6            ; x1 * cos - x2 * sin
+    vmulps  ymm5, ymm1, ymm2            ; x2 * cos
+    vmulps  ymm6, ymm0, ymm3            ; x1 * sin
+    vaddps  ymm5, ymm5, ymm6            ; x2 * cos + x1 * sin
+%else
     vfnmadd231ps ymm4, ymm1, ymm3       ; x1 * cos - x2 * sin
     vmulps  ymm5, ymm1, ymm2            ; x2 * cos
     vfmadd231ps ymm5, ymm0, ymm3        ; x2 * cos + x1 * sin
+%endif
     vmovups [rdi + rax], ymm4
     vmovups [r11 + rax], ymm5
     add     rax, 32
@@ -389,10 +534,21 @@ rmsnorm_avx2:
     vmovups ymm6, [rsi + rax + 32]
     vmovups ymm7, [rsi + rax + 64]
     vmovups ymm8, [rsi + rax + 96]
+%if AVX1_ONLY
+    vmulps  ymm5, ymm5, ymm5
+    vmulps  ymm6, ymm6, ymm6
+    vmulps  ymm7, ymm7, ymm7
+    vmulps  ymm8, ymm8, ymm8
+    vaddps  ymm1, ymm1, ymm5
+    vaddps  ymm2, ymm2, ymm6
+    vaddps  ymm3, ymm3, ymm7
+    vaddps  ymm4, ymm4, ymm8
+%else
     vfmadd231ps ymm1, ymm5, ymm5
     vfmadd231ps ymm2, ymm6, ymm6
     vfmadd231ps ymm3, ymm7, ymm7
     vfmadd231ps ymm4, ymm8, ymm8
+%endif
     add     rax, 128
     jmp     .ss_lp
 .ss_red:
@@ -413,7 +569,12 @@ rmsnorm_avx2:
     vsqrtss xmm1, xmm1, xmm1            ; rms
     vmovss  xmm2, [rel f_one]
     vdivss  xmm1, xmm2, xmm1            ; inv_rms = 1.0 / rms
+%if AVX1_ONLY
+    vshufps xmm1, xmm1, xmm1, 0x00
+    vinsertf128 ymm1, ymm1, xmm1, 1
+%else
     vbroadcastss ymm1, xmm1
+%endif
 
     xor     eax, eax
 .scale_lp:
@@ -452,7 +613,12 @@ softmax_avx2:
     inc     rcx
     jmp     .max_lp
 .max_done:
+%if AVX1_ONLY
+    vshufps xmm6, xmm6, xmm6, 0x00
+    vinsertf128 ymm6, ymm6, xmm6, 1      ; ymm6 = max_val (preserved across fast_expf_avx2)
+%else
     vbroadcastss ymm6, xmm6             ; ymm6 = max_val (preserved across fast_expf_avx2)
+%endif
     vxorps  ymm7, ymm7, ymm7            ; ymm7 = sum accumulator (preserved!)
     xor     ecx, ecx                    ; index i
 
@@ -492,7 +658,12 @@ softmax_avx2:
 .norm:
     vmovss  xmm0, [rel f_one]
     vdivss  xmm7, xmm0, xmm7            ; inv_sum
+%if AVX1_ONLY
+    vshufps xmm7, xmm7, xmm7, 0x00
+    vinsertf128 ymm7, ymm7, xmm7, 1
+%else
     vbroadcastss ymm7, xmm7
+%endif
     xor     ecx, ecx
 .norm8_lp:
     lea     rax, [rcx + 8]
@@ -533,8 +704,13 @@ silu_mul_avx2:
     shl     rdx, 2                      ; n_bytes
     mov     rbx, rdx
 
+%if AVX1_ONLY
+    vbroadcastss ymm8, [rel i_abs_mask] ; 0x7FFFFFFF (preserved across fast_expf_avx2!)
+    vbroadcastss ymm9, [rel i_sign_mask]; 0x80000000
+%else
     vpbroadcastd ymm8, [rel i_abs_mask] ; 0x7FFFFFFF (preserved across fast_expf_avx2!)
     vpbroadcastd ymm9, [rel i_sign_mask]; 0x80000000
+%endif
     vbroadcastss ymm10, [rel f_one]     ; 1.0f
 
     xor     ecx, ecx
@@ -598,6 +774,34 @@ argmax_f32:
 
     sub     rsp, 64                     ; 32B vals + 32B idxs
     vmovups ymm0, [rdi]                 ; best_vals = x[0..7]
+%if AVX1_ONLY
+    vmovdqa xmm1, [rel i_iota8]         ; best_idxs[0..3] = [0..3]
+    vmovdqa xmm7, [rel i_iota8 + 16]    ; best_idxs[4..7] = [4..7]
+    vmovdqa xmm3, [rel i_eight_4]       ; step = [8, 8, 8, 8]
+    vpaddd  xmm2, xmm1, xmm3            ; cur_idxs[0..3] = [8..11]
+    vpaddd  xmm6, xmm7, xmm3            ; cur_idxs[4..7] = [12..15]
+    mov     rcx, 8
+    mov     rdx, rsi
+    and     rdx, -8                     ; n8 = n & ~7
+.v_lp:
+    cmp     rcx, rdx
+    jae     .v_red
+    vmovups ymm4, [rdi + rcx*4]
+    vcmpps  ymm5, ymm4, ymm0, 14        ; _CMP_GT_OS: strict > preserves first index
+    vblendvps ymm0, ymm0, ymm4, ymm5
+    vblendvps xmm1, xmm1, xmm2, xmm5
+    vextractf128 xmm8, ymm5, 1
+    vblendvps xmm7, xmm7, xmm6, xmm8
+    vpaddd  xmm2, xmm2, xmm3
+    vpaddd  xmm6, xmm6, xmm3
+    add     rcx, 8
+    jmp     .v_lp
+
+.v_red:
+    vmovups [rsp], ymm0
+    vmovdqu [rsp + 32], xmm1
+    vmovdqu [rsp + 48], xmm7
+%else
     vmovdqa ymm1, [rel i_iota8]         ; best_idxs = [0..7]
     vpbroadcastd ymm3, [rel i_eight]    ; step = [8..8]
     vpaddd  ymm2, ymm1, ymm3            ; cur_idxs = [8..15]
@@ -618,6 +822,7 @@ argmax_f32:
 .v_red:
     vmovups [rsp], ymm0
     vmovdqu [rsp + 32], ymm1
+%endif
     vmovss  xmm0, [rsp]                 ; best_val
     mov     eax, [rsp + 32]             ; best_idx (zero-extended)
     mov     r8d, 1
@@ -685,7 +890,12 @@ sample_top_p:
     ; Scale logits[i] / temp -> probs[i]
     vmovss  xmm2, [rel f_one]
     vdivss  xmm2, xmm2, xmm0            ; inv_temp
+%if AVX1_ONLY
+    vshufps xmm2, xmm2, xmm2, 0x00
+    vinsertf128 ymm2, ymm2, xmm2, 1
+%else
     vbroadcastss ymm2, xmm2
+%endif
     xor     eax, eax
 .sc_lp:
     lea     rcx, [rax + 8]
@@ -810,6 +1020,11 @@ section .rodata
 align 32
 i_iota8:     dd 0, 1, 2, 3, 4, 5, 6, 7
 i_eight:     dd 8
+%if AVX1_ONLY
+align 16
+i_127_4:     dd 127, 127, 127, 127
+i_eight_4:   dd 8, 8, 8, 8
+%endif
 ; Float32 constants
 f_one:       dd 1.0
 f_exp_hi:    dd 88.3762626647949

@@ -37,6 +37,10 @@ default rel
 %define FAST_Q8 1
 %endif
 
+%ifndef AVX1_ONLY
+%define AVX1_ONLY 0
+%endif
+
 %ifndef Q8_PREFETCH
 %define Q8_PREFETCH prefetcht0
 %endif
@@ -87,13 +91,52 @@ dequant_row_q8_0:
     movzx   r10d, word [r8 + rax*2]     ; v2 fp16 scale[b]
     vmovd   xmm4, r10d
     vcvtph2ps xmm4, xmm4
+%if AVX1_ONLY
+    vshufps xmm4, xmm4, xmm4, 0x00
+%else
     vbroadcastss ymm4, xmm4
+%endif
 .sc_ok:
     mov     r9, rax
     shl     r9, 5                       ; b * 32 (q offset)
     mov     r10, rax
     shl     r10, 7                      ; b * 128 (out offset)
 
+%if AVX1_ONLY
+    vpmovsxbd xmm0, dword [rdi + r9]
+    vpmovsxbd xmm1, dword [rdi + r9 + 4]
+    vpmovsxbd xmm2, dword [rdi + r9 + 8]
+    vpmovsxbd xmm3, dword [rdi + r9 + 12]
+    vcvtdq2ps xmm0, xmm0
+    vcvtdq2ps xmm1, xmm1
+    vcvtdq2ps xmm2, xmm2
+    vcvtdq2ps xmm3, xmm3
+    vmulps  xmm0, xmm0, xmm4
+    vmulps  xmm1, xmm1, xmm4
+    vmulps  xmm2, xmm2, xmm4
+    vmulps  xmm3, xmm3, xmm4
+    vmovups [rsi + r10], xmm0
+    vmovups [rsi + r10 + 16], xmm1
+    vmovups [rsi + r10 + 32], xmm2
+    vmovups [rsi + r10 + 48], xmm3
+
+    vpmovsxbd xmm0, dword [rdi + r9 + 16]
+    vpmovsxbd xmm1, dword [rdi + r9 + 20]
+    vpmovsxbd xmm2, dword [rdi + r9 + 24]
+    vpmovsxbd xmm3, dword [rdi + r9 + 28]
+    vcvtdq2ps xmm0, xmm0
+    vcvtdq2ps xmm1, xmm1
+    vcvtdq2ps xmm2, xmm2
+    vcvtdq2ps xmm3, xmm3
+    vmulps  xmm0, xmm0, xmm4
+    vmulps  xmm1, xmm1, xmm4
+    vmulps  xmm2, xmm2, xmm4
+    vmulps  xmm3, xmm3, xmm4
+    vmovups [rsi + r10 + 64], xmm0
+    vmovups [rsi + r10 + 80], xmm1
+    vmovups [rsi + r10 + 96], xmm2
+    vmovups [rsi + r10 + 112], xmm3
+%else
     vpmovsxbd ymm0, qword [rdi + r9]
     vpmovsxbd ymm1, qword [rdi + r9 + 8]
     vpmovsxbd ymm2, qword [rdi + r9 + 16]
@@ -110,6 +153,7 @@ dequant_row_q8_0:
     vmovups [rsi + r10 + 32], ymm1
     vmovups [rsi + r10 + 64], ymm2
     vmovups [rsi + r10 + 96], ymm3
+%endif
 
     inc     rax
     jmp     .lp
@@ -130,12 +174,20 @@ quantize_x_q8_0:
     lea     r9, [rel q8_xq]
     lea     r10, [rel q8_xs]
 
+%if AVX1_ONLY
+    vbroadcastss ymm12, [rel q8_abs_mask]
+    vmovss  xmm13, [rel q8_inv_127]
+    vmovss  xmm14, [rel q8_f127]
+    vxorps  xmm15, xmm15, xmm15
+    vmovdqa xmm10, [rel q8_min_i8_16]
+%else
     vpbroadcastd ymm12, [rel q8_abs_mask]
     vmovss  xmm13, [rel q8_inv_127]
     vmovss  xmm14, [rel q8_f127]
     vxorps  xmm15, xmm15, xmm15
     vmovdqa ymm11, [rel q8_pack_perm]
     vpbroadcastb ymm10, [rel q8_min_i8]
+%endif
 
     xor     eax, eax                    ; b = 0
     xor     r8d, r8d                    ; x byte offset (b * 128)
@@ -172,7 +224,12 @@ quantize_x_q8_0:
     jbe     .qinv_ok
     vdivss  xmm6, xmm14, xmm4           ; inv_scale = 127.0f / max_abs
 .qinv_ok:
+%if AVX1_ONLY
+    vshufps xmm6, xmm6, xmm6, 0x00
+    vinsertf128 ymm6, ymm6, xmm6, 1
+%else
     vbroadcastss ymm6, xmm6
+%endif
 
     vmulps  ymm0, ymm0, ymm6
     vmulps  ymm1, ymm1, ymm6
@@ -184,6 +241,23 @@ quantize_x_q8_0:
     vcvtps2dq ymm2, ymm2
     vcvtps2dq ymm3, ymm3
 
+%if AVX1_ONLY
+    vextractf128 xmm4, ymm0, 1
+    vpackssdw xmm0, xmm0, xmm4          ; elements 0..7 (int16)
+    vextractf128 xmm5, ymm1, 1
+    vpackssdw xmm1, xmm1, xmm5          ; elements 8..15 (int16)
+    vpacksswb xmm0, xmm0, xmm1          ; elements 0..15 (int8)
+    vpmaxsb xmm0, xmm0, xmm10           ; clamp >= -127
+    vmovdqa [r9 + rdx], xmm0            ; q8_xq[b*32 .. b*32+15]
+
+    vextractf128 xmm4, ymm2, 1
+    vpackssdw xmm2, xmm2, xmm4          ; elements 16..23 (int16)
+    vextractf128 xmm5, ymm3, 1
+    vpackssdw xmm3, xmm3, xmm5          ; elements 24..31 (int16)
+    vpacksswb xmm2, xmm2, xmm3          ; elements 16..31 (int8)
+    vpmaxsb xmm2, xmm2, xmm10           ; clamp >= -127
+    vmovdqa [r9 + rdx + 16], xmm2       ; q8_xq[b*32+16 .. b*32+31]
+%else
     vpackssdw ymm0, ymm0, ymm1
     vpackssdw ymm2, ymm2, ymm3
     vpacksswb ymm0, ymm0, ymm2
@@ -191,6 +265,7 @@ quantize_x_q8_0:
     vpmaxsb ymm0, ymm0, ymm10           ; clamp >= -127 (prevents -128 overflow)
 
     vmovdqa [r9 + rdx], ymm0            ; q8_xq[b*32 .. b*32+31]
+%endif
 
     add     r8, 128
     add     rdx, 32
@@ -209,10 +284,38 @@ quantize_x_q8_0:
 ; Prefetching [r8 + rbx] (= [w + K + rbx]) streams monotonically across both
 ; the current row's scales and the entire next row without jumping pages or
 ; resetting the CPU's L1/L2 hardware stream prefetcher.
+%if AVX1_ONLY
+%macro INT8_1BLK_AVX1 3
+    vmovdqa    xmm4,  [r11 + rbx + (%1)]
+    vmovdqa    xmm10, [r11 + rbx + (%1) + 16]
+    vpabsb     xmm5,  xmm4
+    vpabsb     xmm11, xmm10
+    vmovdqu    xmm6,  [rax + rbx + (%1)]
+    vmovdqu    xmm7,  [rax + rbx + (%1) + 16]
+    vpsignb    xmm6,  xmm6, xmm4
+    vpsignb    xmm7,  xmm7, xmm10
+    vpmaddubsw xmm6,  xmm5, xmm6
+    vpmaddubsw xmm7,  xmm11, xmm7
+    vpmaddwd   xmm6,  xmm6, xmm15
+    vpmaddwd   xmm7,  xmm7, xmm15
+    vpaddd     xmm6,  xmm6, xmm7
+    vcvtdq2ps  xmm6,  xmm6
+    vpermilps  xmm8,  xmm12, (%2)
+    vmulps     xmm6,  xmm6, xmm8
+    vaddps     %3,    %3,   xmm6
+%endmacro
+%endif
+
 %macro INT8_1ROW_4BLK 0
     Q8_PREFETCH [r8 + rbx]
     Q8_PREFETCH [r8 + rbx + 64]
 
+%if AVX1_ONLY
+    INT8_1BLK_AVX1  0, 0x00, xmm0
+    INT8_1BLK_AVX1 32, 0x55, xmm1
+    INT8_1BLK_AVX1 64, 0xAA, xmm2
+    INT8_1BLK_AVX1 96, 0xFF, xmm3
+%else
     ; Blocks 0 & 1 (+0, +32)
     vmovdqa    ymm4,  [r11 + rbx]
     vmovdqa    ymm10, [r11 + rbx + 32]
@@ -252,6 +355,7 @@ quantize_x_q8_0:
     vpermilps  ymm9,  ymm12, 0xFF
     vfmadd231ps ymm2, ymm6, ymm8
     vfmadd231ps ymm3, ymm7, ymm9
+%endif
 %endmacro
 
 ; ----------------------------------------------------------------------------
@@ -277,7 +381,11 @@ matmul_q8_0_range:
     jle     .exit
 
     lea     rdx, [rdx + r8 * 4]         ; rdx = out_ptr = out + r0 * 4
+%if AVX1_ONLY
+    vmovdqa xmm15, [rel q8_one16_8]     ; 8x int16(1)
+%else
     vpbroadcastw ymm15, [rel q8_one16]  ; 16x int16(1)
+%endif
     lea     r11, [rel q8_xq]
     lea     rbp, [rel q8_xs]
     mov     r15, rcx                    ; r15 = K
@@ -315,7 +423,9 @@ align 16
 .blk4_f32:
     vmovups    xmm12, [r8 + r9]         ; 4x fp32 scale_w
     vmulps     xmm12, xmm12, [rbp + r9] ; * 4x fp32 scale_x
+%if !AVX1_ONLY
     vinsertf128 ymm12, ymm12, xmm12, 1
+%endif
 
     INT8_1ROW_4BLK
 
@@ -327,6 +437,27 @@ align 16
 .tail_f32:
     cmp     rbx, r15
     jae     .red_f32
+%if AVX1_ONLY
+    vmovdqa    xmm4,  [r11 + rbx]
+    vmovdqa    xmm10, [r11 + rbx + 16]
+    vpabsb     xmm5,  xmm4
+    vpabsb     xmm11, xmm10
+    vmovdqu    xmm6,  [rax + rbx]
+    vmovdqu    xmm7,  [rax + rbx + 16]
+    vpsignb    xmm6,  xmm6, xmm4
+    vpsignb    xmm7,  xmm7, xmm10
+    vpmaddubsw xmm6,  xmm5, xmm6
+    vpmaddubsw xmm7,  xmm11, xmm7
+    vpmaddwd   xmm6,  xmm6, xmm15
+    vpmaddwd   xmm7,  xmm7, xmm15
+    vpaddd     xmm6,  xmm6, xmm7
+    vcvtdq2ps  xmm6,  xmm6
+    vmovss     xmm8,  [r8 + r9]
+    vmulss     xmm8,  xmm8, [rbp + r9]
+    vshufps    xmm8,  xmm8, xmm8, 0x00
+    vmulps     xmm6,  xmm6, xmm8
+    vaddps     xmm0,  xmm0, xmm6
+%else
     vmovdqa    ymm4, [r11 + rbx]
     vpabsb     ymm5, ymm4
     vmovdqu    ymm6, [rax + rbx]
@@ -338,11 +469,19 @@ align 16
     vmulss     xmm8, xmm8, [rbp + r9]
     vbroadcastss ymm8, xmm8
     vfmadd231ps ymm0, ymm6, ymm8
+%endif
     add     rbx, 32
     add     r9, 4
     jmp     .tail_f32
 
 .red_f32:
+%if AVX1_ONLY
+    vaddps  xmm0, xmm0, xmm1
+    vaddps  xmm2, xmm2, xmm3
+    vaddps  xmm0, xmm0, xmm2
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+%else
     vaddps  ymm0, ymm0, ymm1
     vaddps  ymm2, ymm2, ymm3
     vaddps  ymm0, ymm0, ymm2
@@ -350,6 +489,7 @@ align 16
     vhaddps ymm0, ymm0, ymm0
     vextractf128 xmm1, ymm0, 1
     vaddss  xmm0, xmm0, xmm1
+%endif
     vmovss  [rdx], xmm0
     add     rdx, 4
     mov     rax, r12
@@ -387,7 +527,9 @@ align 16
     vmovq      xmm12, qword [r8 + r9]   ; 4x fp16 scale_w
     vcvtph2ps  xmm12, xmm12             ; -> 4x fp32
     vmulps     xmm12, xmm12, [rbp + r9*2] ; * 4x fp32 scale_x
+%if !AVX1_ONLY
     vinsertf128 ymm12, ymm12, xmm12, 1
+%endif
 
     INT8_1ROW_4BLK
 
@@ -399,6 +541,29 @@ align 16
 .tail_f16:
     cmp     rbx, r15
     jae     .red_f16
+%if AVX1_ONLY
+    vmovdqa    xmm4,  [r11 + rbx]
+    vmovdqa    xmm10, [r11 + rbx + 16]
+    vpabsb     xmm5,  xmm4
+    vpabsb     xmm11, xmm10
+    vmovdqu    xmm6,  [rax + rbx]
+    vmovdqu    xmm7,  [rax + rbx + 16]
+    vpsignb    xmm6,  xmm6, xmm4
+    vpsignb    xmm7,  xmm7, xmm10
+    vpmaddubsw xmm6,  xmm5, xmm6
+    vpmaddubsw xmm7,  xmm11, xmm7
+    vpmaddwd   xmm6,  xmm6, xmm15
+    vpmaddwd   xmm7,  xmm7, xmm15
+    vpaddd     xmm6,  xmm6, xmm7
+    vcvtdq2ps  xmm6,  xmm6
+    movzx      ecx, word [r8 + r9]
+    vmovd      xmm8, ecx
+    vcvtph2ps  xmm8, xmm8
+    vmulss     xmm8, xmm8, [rbp + r9*2]
+    vshufps    xmm8, xmm8, xmm8, 0x00
+    vmulps     xmm6, xmm6, xmm8
+    vaddps     xmm0, xmm0, xmm6
+%else
     vmovdqa    ymm4, [r11 + rbx]
     vpabsb     ymm5, ymm4
     vmovdqu    ymm6, [rax + rbx]
@@ -412,11 +577,19 @@ align 16
     vmulss     xmm8, xmm8, [rbp + r9*2]
     vbroadcastss ymm8, xmm8
     vfmadd231ps ymm0, ymm6, ymm8
+%endif
     add     rbx, 32
     add     r9, 2
     jmp     .tail_f16
 
 .red_f16:
+%if AVX1_ONLY
+    vaddps  xmm0, xmm0, xmm1
+    vaddps  xmm2, xmm2, xmm3
+    vaddps  xmm0, xmm0, xmm2
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+%else
     vaddps  ymm0, ymm0, ymm1
     vaddps  ymm2, ymm2, ymm3
     vaddps  ymm0, ymm0, ymm2
@@ -424,6 +597,7 @@ align 16
     vhaddps ymm0, ymm0, ymm0
     vextractf128 xmm1, ymm0, 1
     vaddss  xmm0, xmm0, xmm1
+%endif
     vmovss  [rdx], xmm0
     add     rdx, 4
     mov     rax, r12
@@ -520,7 +694,109 @@ matmul_q8_0_range:
     xor     r14d, r14d                  ; b_idx = 0, 1, 2, ... (block index)
     mov     ebp, [rsp + 40]             ; is_fp16
 
+%if AVX1_ONLY
+%macro FP32_4ROW_4ELEM 2
+    vpmovsxbd xmm12, dword [rax + r13 + (%1)]
+    vpmovsxbd xmm13, dword [rcx + r13 + (%1)]
+    vpmovsxbd xmm14, dword [rdx + r13 + (%1)]
+    vpmovsxbd xmm15, dword [rsi + r13 + (%1)]
+    vcvtdq2ps xmm12, xmm12
+    vcvtdq2ps xmm13, xmm13
+    vcvtdq2ps xmm14, xmm14
+    vcvtdq2ps xmm15, xmm15
+    vmulps    xmm12, xmm12, %2
+    vmulps    xmm13, xmm13, %2
+    vmulps    xmm14, xmm14, %2
+    vmulps    xmm15, xmm15, %2
+    vaddps    xmm8,  xmm8,  xmm12
+    vaddps    xmm9,  xmm9,  xmm13
+    vaddps    xmm10, xmm10, xmm14
+    vaddps    xmm11, xmm11, xmm15
+%endmacro
+%endif
+
 .blk4_lp:
+%if AVX1_ONLY
+    vmovups xmm4, [r11 + r12]
+    vmovups xmm5, [r11 + r12 + 16]
+    vmovups xmm6, [r11 + r12 + 32]
+    vmovups xmm7, [r11 + r12 + 48]
+
+    vpmovsxbd xmm8,  dword [rax + r13]
+    vpmovsxbd xmm9,  dword [rcx + r13]
+    vpmovsxbd xmm10, dword [rdx + r13]
+    vpmovsxbd xmm11, dword [rsi + r13]
+    vcvtdq2ps xmm8,  xmm8
+    vcvtdq2ps xmm9,  xmm9
+    vcvtdq2ps xmm10, xmm10
+    vcvtdq2ps xmm11, xmm11
+    vmulps    xmm8,  xmm8,  xmm4
+    vmulps    xmm9,  xmm9,  xmm4
+    vmulps    xmm10, xmm10, xmm4
+    vmulps    xmm11, xmm11, xmm4
+
+    FP32_4ROW_4ELEM  4, xmm5
+    FP32_4ROW_4ELEM  8, xmm6
+    FP32_4ROW_4ELEM 12, xmm7
+
+    vmovups xmm4, [r11 + r12 + 64]
+    vmovups xmm5, [r11 + r12 + 80]
+    vmovups xmm6, [r11 + r12 + 96]
+    vmovups xmm7, [r11 + r12 + 112]
+
+    FP32_4ROW_4ELEM 16, xmm4
+    FP32_4ROW_4ELEM 20, xmm5
+    FP32_4ROW_4ELEM 24, xmm6
+    FP32_4ROW_4ELEM 28, xmm7
+
+    test    ebp, ebp
+    jnz     .s0123_f16
+    vmovss  xmm12, [rdi + r14*4]
+    vmovss  xmm13, [r8  + r14*4]
+    vmovss  xmm14, [r9  + r14*4]
+    vmovss  xmm15, [r10 + r14*4]
+    vshufps xmm12, xmm12, xmm12, 0x00
+    vshufps xmm13, xmm13, xmm13, 0x00
+    vshufps xmm14, xmm14, xmm14, 0x00
+    vshufps xmm15, xmm15, xmm15, 0x00
+    jmp     .s0123_ok
+.s0123_f16:
+    movzx   ebx, word [rdi + r14*2]
+    vmovd   xmm12, ebx
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+    movzx   ebx, word [r8  + r14*2]
+    vmovd   xmm13, ebx
+    vcvtph2ps xmm13, xmm13
+    vshufps xmm13, xmm13, xmm13, 0x00
+    movzx   ebx, word [r9  + r14*2]
+    vmovd   xmm14, ebx
+    vcvtph2ps xmm14, xmm14
+    vshufps xmm14, xmm14, xmm14, 0x00
+    movzx   ebx, word [r10 + r14*2]
+    vmovd   xmm15, ebx
+    vcvtph2ps xmm15, xmm15
+    vshufps xmm15, xmm15, xmm15, 0x00
+.s0123_ok:
+    vmulps  xmm8,  xmm8,  xmm12
+    vmulps  xmm9,  xmm9,  xmm13
+    vmulps  xmm10, xmm10, xmm14
+    vmulps  xmm11, xmm11, xmm15
+    vaddps  xmm0,  xmm0,  xmm8
+    vaddps  xmm1,  xmm1,  xmm9
+    vaddps  xmm2,  xmm2,  xmm10
+    vaddps  xmm3,  xmm3,  xmm11
+
+    add     r12, 128
+    add     r13, 32
+    inc     r14
+    cmp     r13, r15
+    jb      .blk4_lp
+
+    vhaddps xmm0, xmm0, xmm1
+    vhaddps xmm2, xmm2, xmm3
+    vhaddps xmm0, xmm0, xmm2
+%else
     vmovups ymm4, [r11 + r12]
     vmovups ymm5, [r11 + r12 + 32]
     vmovups ymm6, [r11 + r12 + 64]
@@ -631,6 +907,7 @@ matmul_q8_0_range:
     vhaddps ymm0, ymm0, ymm2
     vextractf128 xmm1, ymm0, 1
     vaddps  xmm0, xmm0, xmm1
+%endif
 
     mov     rax, [rsp + 0]
     vmovups [rax], xmm0
@@ -654,6 +931,63 @@ matmul_q8_0_range:
     xor     r14d, r14d
     mov     ebp, [rsp + 40]
 .blk1_lp:
+%if AVX1_ONLY
+    vpmovsxbd xmm8,  dword [rax + r13]
+    vpmovsxbd xmm9,  dword [rax + r13 + 4]
+    vpmovsxbd xmm10, dword [rax + r13 + 8]
+    vpmovsxbd xmm11, dword [rax + r13 + 12]
+    vcvtdq2ps xmm8,  xmm8
+    vcvtdq2ps xmm9,  xmm9
+    vcvtdq2ps xmm10, xmm10
+    vcvtdq2ps xmm11, xmm11
+    vmulps    xmm8,  xmm8,  [r11 + r12]
+    vmulps    xmm9,  xmm9,  [r11 + r12 + 16]
+    vmulps    xmm10, xmm10, [r11 + r12 + 32]
+    vmulps    xmm11, xmm11, [r11 + r12 + 48]
+    vaddps    xmm8,  xmm8,  xmm9
+    vaddps    xmm10, xmm10, xmm11
+    vaddps    xmm8,  xmm8,  xmm10
+
+    vpmovsxbd xmm12, dword [rax + r13 + 16]
+    vpmovsxbd xmm13, dword [rax + r13 + 20]
+    vpmovsxbd xmm14, dword [rax + r13 + 24]
+    vpmovsxbd xmm15, dword [rax + r13 + 28]
+    vcvtdq2ps xmm12, xmm12
+    vcvtdq2ps xmm13, xmm13
+    vcvtdq2ps xmm14, xmm14
+    vcvtdq2ps xmm15, xmm15
+    vmulps    xmm12, xmm12, [r11 + r12 + 64]
+    vmulps    xmm13, xmm13, [r11 + r12 + 80]
+    vmulps    xmm14, xmm14, [r11 + r12 + 96]
+    vmulps    xmm15, xmm15, [r11 + r12 + 112]
+    vaddps    xmm12, xmm12, xmm13
+    vaddps    xmm14, xmm14, xmm15
+    vaddps    xmm12, xmm12, xmm14
+    vaddps    xmm8,  xmm8,  xmm12
+
+    test    ebp, ebp
+    jnz     .s1_f16
+    vmovss  xmm12, [rdi + r14*4]
+    vshufps xmm12, xmm12, xmm12, 0x00
+    jmp     .s1_ok
+.s1_f16:
+    movzx   ebx, word [rdi + r14*2]
+    vmovd   xmm12, ebx
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+.s1_ok:
+    vmulps  xmm8, xmm8, xmm12
+    vaddps  xmm0, xmm0, xmm8
+
+    add     r12, 128
+    add     r13, 32
+    inc     r14
+    cmp     r13, r15
+    jb      .blk1_lp
+
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+%else
     vpmovsxbd ymm8,  qword [rax + r13]
     vpmovsxbd ymm9,  qword [rax + r13 + 8]
     vpmovsxbd ymm10, qword [rax + r13 + 16]
@@ -688,6 +1022,7 @@ matmul_q8_0_range:
     vhaddps ymm0, ymm0, ymm0
     vextractf128 xmm1, ymm0, 1
     vaddss  xmm0, xmm0, xmm1
+%endif
     mov     rax, [rsp + 0]
     vmovss  [rax], xmm0
     add     rax, 4
@@ -726,10 +1061,21 @@ dot_f32_avx2:
     vmovups ymm5, [rdi + rax + 32]
     vmovups ymm6, [rdi + rax + 64]
     vmovups ymm7, [rdi + rax + 96]
+%if AVX1_ONLY
+    vmulps  ymm4, ymm4, [rsi + rax]
+    vmulps  ymm5, ymm5, [rsi + rax + 32]
+    vmulps  ymm6, ymm6, [rsi + rax + 64]
+    vmulps  ymm7, ymm7, [rsi + rax + 96]
+    vaddps  ymm0, ymm0, ymm4
+    vaddps  ymm1, ymm1, ymm5
+    vaddps  ymm2, ymm2, ymm6
+    vaddps  ymm3, ymm3, ymm7
+%else
     vfmadd231ps ymm0, ymm4, [rsi + rax]
     vfmadd231ps ymm1, ymm5, [rsi + rax + 32]
     vfmadd231ps ymm2, ymm6, [rsi + rax + 64]
     vfmadd231ps ymm3, ymm7, [rsi + rax + 96]
+%endif
     add     rax, 128
     jmp     .lp
 .red:
@@ -748,7 +1094,12 @@ dot_f32_avx2:
 ; dst[i] += alpha * src[i]
 ; ----------------------------------------------------------------------------
 saxpy_f32_avx2:
+%if AVX1_ONLY
+    vshufps xmm0, xmm0, xmm0, 0x00
+    vinsertf128 ymm0, ymm0, xmm0, 1
+%else
     vbroadcastss ymm0, xmm0
+%endif
     shl     rdx, 2
     xor     eax, eax
 .lp:
@@ -758,10 +1109,21 @@ saxpy_f32_avx2:
     vmovups ymm2, [rdi + rax + 32]
     vmovups ymm3, [rdi + rax + 64]
     vmovups ymm4, [rdi + rax + 96]
+%if AVX1_ONLY
+    vmulps  ymm5, ymm0, [rsi + rax]
+    vmulps  ymm6, ymm0, [rsi + rax + 32]
+    vmulps  ymm7, ymm0, [rsi + rax + 64]
+    vmulps  ymm8, ymm0, [rsi + rax + 96]
+    vaddps  ymm1, ymm1, ymm5
+    vaddps  ymm2, ymm2, ymm6
+    vaddps  ymm3, ymm3, ymm7
+    vaddps  ymm4, ymm4, ymm8
+%else
     vfmadd231ps ymm1, ymm0, [rsi + rax]
     vfmadd231ps ymm2, ymm0, [rsi + rax + 32]
     vfmadd231ps ymm3, ymm0, [rsi + rax + 64]
     vfmadd231ps ymm4, ymm0, [rsi + rax + 96]
+%endif
     vmovups [rdi + rax], ymm1
     vmovups [rdi + rax + 32], ymm2
     vmovups [rdi + rax + 64], ymm3
@@ -780,6 +1142,11 @@ q8_f127:      dd 127.0
 q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
 q8_one16:     dw 1
 q8_min_i8:    db -127
+%if AVX1_ONLY
+align 16
+q8_one16_8:   times 8 dw 1
+q8_min_i8_16: times 16 db -127
+%endif
 %endif
 
 section .bss
