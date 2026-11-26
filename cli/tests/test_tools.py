@@ -23,8 +23,9 @@ from aios_cli.transport import MockTransport
 def test_build_tool_primer_fits_serial_budget() -> None:
     primer = build_tool_primer()
     assert "\n" not in primer
-    assert len(primer.encode("utf-8")) < 320
+    assert len(primer.encode("utf-8")) <= 315
     assert "<tool_call>" in primer
+    assert "search_text(path,pattern)" in primer
 
 
 def test_parse_tool_calls_standard_and_qwen_malformed() -> None:
@@ -193,6 +194,7 @@ def test_format_tool_result_for_model_utf8_single_line() -> None:
 
 
 def _make_test_app(tmp_path: Path, **kwargs) -> tuple[AiosReplApp, MockTransport, StringIO]:
+    kwargs.setdefault("workflow_mode", "off")
     transport = MockTransport()
     buf = StringIO()
     app = AiosReplApp(

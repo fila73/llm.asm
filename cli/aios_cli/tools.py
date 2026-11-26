@@ -59,6 +59,12 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         description="List files and subdirectories in a directory.",
         mutating=False,
     ),
+    "search_text": ToolSpec(
+        name="search_text",
+        signature="search_text(path, pattern)",
+        description="Count and show matching lines for a text/regex pattern in a file or directory.",
+        mutating=False,
+    ),
     "powershell": ToolSpec(
         name="powershell",
         signature="powershell(command, timeout=15)",
@@ -74,6 +80,10 @@ _ARG_ALIASES: dict[str, str] = {
     "filepath": "path",
     "text": "content",
     "data": "content",
+    "query": "pattern",
+    "word": "pattern",
+    "needle": "pattern",
+    "keyword": "pattern",
 }
 
 _FENCE_BLOCK_RE = re.compile(
@@ -82,12 +92,18 @@ _FENCE_BLOCK_RE = re.compile(
 )
 
 
+_SEARCH_SKIP_DIRS: frozenset[str] = frozenset({".git", ".venv", "__pycache__", "node_modules"})
+_MAX_SEARCH_FILE_BYTES: int = 2 * 1024 * 1024
+_MAX_SEARCH_PREVIEW_LINES: int = 25
+
+
 def build_tool_primer() -> str:
     """Return a compact single-line tool primer fitting comfortably in 1023B COM1."""
     return (
         "Tools available. To call a tool, output ONLY: "
         '<tool_call>{"name":"TOOL","arguments":{...}}</tool_call> '
-        'Tools: read_file(path), write_file(path,content), list_dir(path="."), powershell(command). '
+        'Tools: read_file(path), write_file(path,content), list_dir(path="."), '
+        "search_text(path,pattern), powershell(command). "
         "Wait for <tool_response> from the user; never fabricate <tool_response>."
     )
 
@@ -406,6 +422,86 @@ class ToolExecutor:
         out, truncated = truncate_utf8("\n".join(formatted), self.max_result_bytes)
         return ToolResult(name="list_dir", ok=True, output=out, truncated=truncated)
 
+    def search_text(self, path: str, pattern: str) -> ToolResult:
+        """Count and preview lines matching `pattern` in a file or directory."""
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError("Missing required 'pattern' argument")
+
+        path_arg = path if isinstance(path, str) and path.strip() else "."
+        target = self.resolve_path(path_arg)
+        if not target.exists():
+            return ToolResult(
+                name="search_text",
+                ok=False,
+                output=f"Path not found: {target}",
+            )
+
+        try:
+            rx = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            rx = re.compile(re.escape(pattern), re.IGNORECASE)
+
+        is_single_file = target.is_file()
+        if is_single_file:
+            files = [target]
+        elif target.is_dir():
+            files = []
+            for entry in sorted(target.rglob("*"), key=lambda p: p.as_posix().lower()):
+                if not entry.is_file():
+                    continue
+                if any(part in _SEARCH_SKIP_DIRS for part in entry.relative_to(target).parts):
+                    continue
+                try:
+                    if entry.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
+                files.append(entry)
+        else:
+            return ToolResult(
+                name="search_text",
+                ok=False,
+                output=f"Path not found: {target}",
+            )
+
+        total_matches = 0
+        matched_lines = 0
+        matched_files = 0
+        previews: list[str] = []
+
+        for file_path in files:
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            file_matched = False
+            rel_label = (
+                file_path.name
+                if is_single_file
+                else file_path.relative_to(target).as_posix()
+            )
+            for line_no, line in enumerate(content.splitlines(), start=1):
+                count = len(rx.findall(line))
+                if count > 0:
+                    total_matches += count
+                    matched_lines += 1
+                    file_matched = True
+                    if len(previews) < _MAX_SEARCH_PREVIEW_LINES:
+                        if is_single_file:
+                            previews.append(f"{line_no}: {line}")
+                        else:
+                            previews.append(f"{rel_label}: {line_no}: {line}")
+            if file_matched:
+                matched_files += 1
+
+        header = (
+            f"[search path={target.name} pattern={pattern!r} "
+            f"matches={total_matches} lines={matched_lines} files={matched_files}]"
+        )
+        body = "\n".join(previews) if previews else "(no matches)"
+        out, truncated = truncate_utf8(f"{header}\n{body}", self.max_result_bytes)
+        return ToolResult(name="search_text", ok=True, output=out, truncated=truncated)
+
     def powershell(self, command: str, timeout: int = 15) -> ToolResult:
         """Run a non-interactive PowerShell command in `self.cwd`."""
         if not isinstance(command, str) or not command.strip():
@@ -472,6 +568,11 @@ class ToolExecutor:
                 )
             if call.name == "list_dir":
                 return self.list_dir(path=args.get("path", "."))
+            if call.name == "search_text":
+                return self.search_text(
+                    path=args.get("path", "."),
+                    pattern=args.get("pattern", ""),
+                )
             if call.name == "powershell":
                 return self.powershell(
                     command=args.get("command", ""),

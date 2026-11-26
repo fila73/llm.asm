@@ -34,6 +34,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Working directory for local tools (default: current directory)",
     )
+    parser.add_argument(
+        "--workflow",
+        choices=["on", "fast", "off"],
+        default="on",
+        help="Multi-round agentic workflow mode (default: on)",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=3,
+        help="Maximum workflow attempts per prompt (default: 3)",
+    )
     return parser
 
 
@@ -65,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
         tools_enabled=not args.no_tools,
         auto_approve=args.auto_approve,
         cwd=Path(args.cwd) if args.cwd else None,
+        workflow_mode=args.workflow,
+        max_retries=max(1, args.max_retries),
     )
 
     if args.once is not None:

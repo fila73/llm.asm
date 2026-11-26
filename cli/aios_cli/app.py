@@ -42,6 +42,13 @@ from .transport import (
     TurnStats,
     prepare_serial_line,
 )
+from .workflow import (
+    build_llm_sanity_prompt,
+    build_retry_prompt,
+    detect_task_hints,
+    deterministic_sanity_check,
+    parse_llm_sanity_verdict,
+)
 
 LOCAL_COMMANDS: dict[str, str] = {
     "/copy": "Zkopíruje poslední odpověď (nebo '/copy code' pro blok kódu)",
@@ -49,6 +56,7 @@ LOCAL_COMMANDS: dict[str, str] = {
     "/export": "Uloží JSON přepis konverzace (/export [soubor.json])",
     "/file": "Načte lokální soubor jako prompt (/file <cesta>)",
     "/tools": "Ovládání lokálních nástrojů (/tools [on|off|auto|ask|list])",
+    "/workflow": "Ovládání multi-round workflow (/workflow [on|fast|off|status])",
     "/cwd": "Zobrazí nebo změní pracovní adresář nástrojů (/cwd [cesta])",
     "/ps": "Spustí PowerShell (/ps <cmd>, /ps! <cmd> pošle výsledek modelu)",
     "/read": "Načte a zobrazí lokální soubor v panelu (/read <cesta>)",
@@ -232,7 +240,11 @@ class AiosReplApp:
         auto_approve: bool = False,
         cwd: Path | None = None,
         max_tool_steps: int = 4,
+        workflow_mode: str = "on",
+        max_retries: int = 3,
     ) -> None:
+        if workflow_mode not in {"on", "fast", "off"}:
+            raise ValueError(f"Invalid workflow_mode: {workflow_mode!r}")
         self.transport: SerialTransport = transport or BareMetalSerialTransport()
         self.raw_mode = raw_mode
         self.think_mode = False
@@ -250,6 +262,8 @@ class AiosReplApp:
         self.tools_enabled = tools_enabled
         self.auto_approve = auto_approve
         self.max_tool_steps = max_tool_steps
+        self.workflow_mode = workflow_mode
+        self.max_retries = max(1, max_retries)
         self.tool_executor = ToolExecutor(cwd=cwd)
         self.tools_primed = False
         self.console = Console(no_color=no_color, highlight=not no_color)
@@ -476,6 +490,21 @@ class AiosReplApp:
             return
         self.console.print("[yellow]Použití: /tools [on|off|auto|ask|list][/yellow]")
 
+    def _handle_workflow_command(self, arg: str) -> None:
+        sub = arg.strip().lower()
+        if sub in {"on", "fast", "off"}:
+            self.workflow_mode = sub
+            self.console.print(
+                f"[green]Workflow režim: {self.workflow_mode.upper()} (max_retries={self.max_retries})[/green]"
+            )
+            return
+        if sub in {"", "status"}:
+            self.console.print(
+                f"[cyan]Workflow: {self.workflow_mode.upper()}[/cyan] · max_retries={self.max_retries}"
+            )
+            return
+        self.console.print("[yellow]Použití: /workflow [on|fast|off|status][/yellow]")
+
     def _handle_cwd_command(self, arg: str) -> None:
         if not arg:
             self.console.print(f"[cyan]CWD: {self.tool_executor.cwd}[/cyan]")
@@ -511,8 +540,66 @@ class AiosReplApp:
             title=f"📄 {path_arg}" if res.ok else f"❌ read_file: {path_arg}",
         )
 
+    def _run_tool_loop(
+        self,
+        result: TurnResult,
+        ans_txt: str,
+        confirm_tool_fn=None,
+    ) -> tuple[TurnResult, str, list[tuple[ToolCall, ToolResult]]]:
+        """Execute up to `self.max_tool_steps` tool calls emitted by the model."""
+        attempt_tools: list[tuple[ToolCall, ToolResult]] = []
+        tool_calls = parse_tool_calls(ans_txt)
+        steps = 0
+        while tool_calls and steps < self.max_tool_steps:
+            steps += 1
+            call = tool_calls[0]
+            self._print_tool_call(call)
+
+            spec = TOOL_SPECS[call.name]
+            if spec.mutating and not self.auto_approve:
+                if self._confirm_tool_call(call, confirm_tool_fn=confirm_tool_fn):
+                    res = self.tool_executor.execute(call)
+                else:
+                    res = ToolResult(name=call.name, ok=False, output="Denied by user")
+            else:
+                res = self.tool_executor.execute(call)
+
+            attempt_tools.append((call, res))
+            self._print_tool_result(res)
+            followup_prompt = format_tool_result_for_model(res)
+            followup_line, _, _ = prepare_serial_line(followup_prompt)
+            result, ans_txt, _ = self._stream_turn(
+                followup_line,
+                history_prompt=followup_prompt,
+            )
+            tool_calls = parse_tool_calls(ans_txt)
+        return result, ans_txt, attempt_tools
+
+    def _run_llm_sanity_check(
+        self,
+        user_prompt: str,
+        attempt_tools: list[tuple[ToolCall, ToolResult]],
+        candidate_answer: str,
+    ) -> tuple[bool, str]:
+        """Run a compact LLM sanity check comparing answer to the last tool result."""
+        last_call, last_res = attempt_tools[-1]
+        status = "ok" if last_res.ok else "error"
+        last_tool_summary = f"{last_call.name}({status}): {last_res.output}"
+        sanity_prompt = build_llm_sanity_prompt(
+            user_prompt, last_tool_summary, candidate_answer
+        )
+        sanity_line, _, _ = prepare_serial_line(sanity_prompt)
+        sanity_res = self.transport.send_line(sanity_line)
+        if sanity_res.stats is not None:
+            self.ctx_used = sanity_res.stats.ctx_used
+            if sanity_res.stats.ctx_max:
+                self.ctx_max = sanity_res.stats.ctx_max
+        if "[chat] context full, resetting KV-cache" in sanity_res.raw_text:
+            self.tools_primed = False
+        return parse_llm_sanity_verdict(sanity_res.answer)
+
     def send_and_render(self, prompt: str, confirm_tool_fn=None) -> TurnResult | None:
-        """Prepare prompt, stream response with Rich Live, run tool loop, and record state."""
+        """Prepare prompt, stream response with Rich Live, run tool/workflow loop, and record state."""
         expanded = expand_shortcodes(prompt)
         stripped = expanded.strip()
         if not stripped:
@@ -521,66 +608,118 @@ class AiosReplApp:
         cmd_token = stripped.split(maxsplit=1)[0].lower()
         is_remote_cmd = cmd_token in _REMOTE_OS_COMMANDS
 
-        will_prime = self.tools_enabled and not self.tools_primed and not is_remote_cmd
-        wire_source = f"{build_tool_primer()} User: {expanded}" if will_prime else expanded
+        if not (self.tools_enabled and not is_remote_cmd and self.workflow_mode != "off"):
+            will_prime = self.tools_enabled and not self.tools_primed and not is_remote_cmd
+            wire_source = f"{build_tool_primer()} User: {expanded}" if will_prime else expanded
 
-        line, was_multiline, was_truncated = prepare_serial_line(wire_source)
-        if not line.strip():
-            return None
+            line, was_multiline, was_truncated = prepare_serial_line(wire_source)
+            if not line.strip():
+                return None
 
-        if will_prime:
-            self.tools_primed = True
+            if will_prime:
+                self.tools_primed = True
 
-        if was_multiline:
-            self.console.print(
-                "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
-            )
-        if was_truncated:
-            self.console.print(
-                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
-            )
+            if was_multiline:
+                self.console.print(
+                    "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
+                )
+            if was_truncated:
+                self.console.print(
+                    "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+                )
+
+            self.last_prompt = prompt
+            self.prompt_history.append(prompt)
+
+            result, ans_txt, _ = self._stream_turn(line, history_prompt=prompt)
+
+            cmd = stripped
+            if cmd == "/think":
+                self.think_mode = True
+            elif cmd == "/nothink":
+                self.think_mode = False
+            elif cmd in {"/clear", "/new", "/reset"}:
+                self.ctx_used = 0
+                self.tools_primed = False
+            elif cmd == "/bench":
+                self.tools_primed = False
+
+            if self.tools_enabled and not is_remote_cmd:
+                result, _, _ = self._run_tool_loop(
+                    result, ans_txt, confirm_tool_fn=confirm_tool_fn
+                )
+
+            return result
 
         self.last_prompt = prompt
         self.prompt_history.append(prompt)
 
-        result, ans_txt, _ = self._stream_turn(line, history_prompt=prompt)
+        hints = detect_task_hints(expanded, self.tool_executor.cwd)
+        if hints.needs_tool:
+            self.console.print(f"[dim]🧭 Workflow: {hints.suggested_tool_hint}[/dim]")
 
-        cmd = stripped
-        if cmd == "/think":
-            self.think_mode = True
-        elif cmd == "/nothink":
-            self.think_mode = False
-        elif cmd in {"/clear", "/new", "/reset"}:
-            self.ctx_used = 0
-            self.tools_primed = False
-        elif cmd == "/bench":
-            self.tools_primed = False
+        next_body = (
+            f"{hints.suggested_tool_hint} {expanded}".strip()
+            if hints.suggested_tool_hint
+            else expanded
+        )
+        result: TurnResult | None = None
 
-        if self.tools_enabled and not is_remote_cmd:
-            tool_calls = parse_tool_calls(ans_txt)
-            steps = 0
-            while tool_calls and steps < self.max_tool_steps:
-                steps += 1
-                call = tool_calls[0]
-                self._print_tool_call(call)
+        for attempt in range(1, self.max_retries + 1):
+            will_prime = not self.tools_primed
+            wire_source = (
+                f"{build_tool_primer()} User: {next_body}" if will_prime else next_body
+            )
+            line, was_multiline, was_truncated = prepare_serial_line(wire_source)
+            if not line.strip():
+                return result
 
-                spec = TOOL_SPECS[call.name]
-                if spec.mutating and not self.auto_approve:
-                    if self._confirm_tool_call(call, confirm_tool_fn=confirm_tool_fn):
-                        res = self.tool_executor.execute(call)
-                    else:
-                        res = ToolResult(name=call.name, ok=False, output="Denied by user")
-                else:
-                    res = self.tool_executor.execute(call)
+            if will_prime:
+                self.tools_primed = True
 
-                self._print_tool_result(res)
-                followup_prompt = format_tool_result_for_model(res)
-                followup_line, _, _ = prepare_serial_line(followup_prompt)
-                result, ans_txt, _ = self._stream_turn(
-                    followup_line,
-                    history_prompt=followup_prompt,
+            if attempt == 1:
+                if was_multiline:
+                    self.console.print(
+                        "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
+                    )
+                if was_truncated:
+                    self.console.print(
+                        "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+                    )
+
+            result, ans_txt, _ = self._stream_turn(
+                line, history_prompt=prompt if attempt == 1 else next_body
+            )
+            result, ans_txt, attempt_tools = self._run_tool_loop(
+                result, ans_txt, confirm_tool_fn=confirm_tool_fn
+            )
+
+            ok, reason = deterministic_sanity_check(
+                expanded, ans_txt, attempt_tools, hints
+            )
+            if ok and self.workflow_mode == "on" and attempt_tools:
+                ok, reason = self._run_llm_sanity_check(
+                    expanded, attempt_tools, ans_txt
                 )
-                tool_calls = parse_tool_calls(ans_txt)
+                if ok:
+                    self.console.print("[green]✔ Sanity check: OK[/green]")
+                else:
+                    self.console.print(
+                        f"[yellow]🔄 Sanity check: RETRY ({reason})[/yellow]"
+                    )
+
+            if ok:
+                break
+
+            if attempt < self.max_retries:
+                self.console.print(
+                    f"[yellow]🔄 Pokus {attempt}/{self.max_retries} neprošel ({reason}) — zkouším znovu...[/yellow]"
+                )
+                if self.ctx_used > 1100:
+                    self.transport.send_line("/clear")
+                    self.ctx_used = 0
+                    self.tools_primed = False
+                next_body = build_retry_prompt(expanded, reason, hints, attempt + 1)
 
         return result
 
@@ -604,6 +743,10 @@ class AiosReplApp:
 
         if cmd == "/tools":
             self._handle_tools_command(arg)
+            return True
+
+        if cmd == "/workflow":
+            self._handle_workflow_command(arg)
             return True
 
         if cmd == "/cwd":
@@ -691,6 +834,7 @@ class AiosReplApp:
                 f"{self.vm_status_str} · ctx={self.ctx_used}/{self.ctx_max} · "
                 f"think={'ON' if self.think_mode else 'OFF'} · "
                 f"tools={tools_state} · "
+                f"WF:{self.workflow_mode.upper()} · "
                 f"view={'RAW' if self.raw_mode else 'MD'} · last={lat}"
             )
             return True
@@ -750,6 +894,7 @@ class AiosReplApp:
             if not self.tools_enabled
             else ("TOOLS:AUTO" if self.auto_approve else "TOOLS:ASK")
         )
+        mode_wf = f"WF:{self.workflow_mode.upper()}"
         hint = (
             "Enter=odeslat · Shift+Enter/Ctrl+J=nový řádek"
             if self.submit_with_enter_ref[0]
@@ -758,7 +903,7 @@ class AiosReplApp:
         return HTML(
             f" <b>VM {self.transport.vmid}@{self.transport.host}</b> | "
             f"ctx {self.ctx_used}/{self.ctx_max} | "
-            f"{mode_think} | {mode_view} | {mode_tools} | "
+            f"{mode_think} | {mode_view} | {mode_tools} | {mode_wf} | "
             f"{byte_len} B/1023 | {hint} "
         )
 
