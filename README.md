@@ -25,7 +25,7 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
   - `build/asm-llm`: `15,544 B` static x86-64 ELF (zero dynamic dependencies)
   - `build/asm-llm-os.elf`: `25,084 B` static Multiboot 1 ELF (zero dynamic dependencies)
   - `build/asm-llm-os.iso`: `634 MiB` hybrid BIOS+UEFI GRUB ISO (`/var/lib/vz/template/iso/asm-llm-os.iso`)
-  - Thin 30B ISO: `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `MODEL_BIN=none`, `ctx=8192 think=0`)
+  - Thin 30B ISO: `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `MODEL_BIN=none`, `ctx=40960 think=0`)
 - **Disassembly ISA audit (`objdump -d`):** `0` FMA or AVX2-only instructions (`AVX1=1`).
 - **Math/SIMD unit tests (`scripts/test_math.py`):** ALL PASSED (`fast_expf_avx2` `1.384e-07`, `fast_sincosf` `2.940e-08`/`2.928e-08`, `init_rope_freqs` `4.366e-14`, `rmsnorm_avx2` `2.056e-07`, `silu_mul_avx2` `6.774e-08`, `matmul_q8_0` v1 & v2 `4.768e-07`, `dequant_row_q4_0 = 0.000e+00`, `matmul_q4_0 = 0.000e+00`, `dot_f32_f16 = 3.037e-06`, `saxpy_f32_f16 = 0.000e+00`, `matmul_f32_range = 1.907e-06`).
 - **MoE synthetic reference parity (`scripts/verify_moe_ref.py`):** ALL PASSED (`1T vs 12T max_abs_diff = 0.0`, `cos = 0.9999795` vs Quantized Ref, `8/8` greedy match, `cos = 0.9987612` vs Unquantized FP32 Ref).
@@ -46,9 +46,9 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
   - `0.00 GB` disk, `6` cores (1 NUMA socket), `3072 MiB` RAM (`balloon: 0`), `--cpu host`, `--scsihw virtio-scsi-pci`, `--scsi0 local:iso/asm-llm-os.iso,media=cdrom` (VirtIO-SCSI DMA boots ISO in ~13.3s vs >90s on emulated IDE PIO).
   - Live `/bench` inside VM `250`: `12.10 tok/s` prefill, **`11.92 tok/s`** decode (`cores=6`); prompt `"What is the capital of the Czech Republic? Answer in one short sentence."` -> `"The capital of the Czech Republic is Prague."` (`12.33 tok/s` decode).
 - **Live Proxmox VE VM `252` (`asm-llm-30b-moe`, `Qwen/Qwen3-30B-A3B` MoE `Q4_0`, running alongside untouched VM `250`):**
-  - Host storage: 24 GiB thin LV `pve/aios-models` mounted at `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17,540,579,328` bytes = `16,728.00 MiB`, 2 MiB-aligned; exported across all 16 BF16 shards / 18,867 tensors in `4977.43 s`: `Q4_0` attention & 128 experts, `Q8_0` embed & untied `lm_head`, FP32 routers, FP16 KV-cache, `max_seq=8192`).
-  - VM topology: 12 physical cores (`2 sockets × 6 cores`, `--numa 1`), 8 GiB RAM (`4096M` bound to Node 0 + `4096M` bound to Node 1), NVDIMM `nv0` at physical `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`), thin ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=8192 think=0`).
-  - Measured on VM `252`: boot `308.15 ms`, `12/12` cores, `Arena: 770 MiB`, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), **prefill `5.20–6.05 tok/s`, decode `4.93–5.20 tok/s`**, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
+  - Host storage: 24 GiB thin LV `pve/aios-models` mounted at `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17,540,579,328` bytes = `16,728.00 MiB`, 2 MiB-aligned; exported across all 16 BF16 shards / 18,867 tensors in `4977.43 s`: `Q4_0` attention & 128 experts, `Q8_0` embed & untied `lm_head`, FP32 routers, FP16 KV-cache, `max_seq=40960`).
+  - VM topology: 12 physical cores (`2 sockets × 6 cores`, `--numa 1`), 8 GiB RAM (`4096M` bound to Node 0 + `4096M` bound to Node 1), NVDIMM `nv0` at physical `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`), thin ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=40960 think=0`).
+  - Measured on VM `252`: boot `2122.01 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.20 tok/s`**, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
 - **CLI unit tests (`pytest cli/tests`):** `39 passed`.
 
 ## How to Use VMs `250` & `252`

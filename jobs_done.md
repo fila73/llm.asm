@@ -54,11 +54,11 @@
     - `scripts/verify_moe_ref.py`: VŠE PROŠLO (`1T vs 12T max_abs_diff = 0.0`, `cos = 0.9999795` vs Quantized Ref, `8/8` greedy shoda, `cos = 0.9987612` vs Unquantized FP32 Ref).
     - Baseline 2-socket NUMA test na `Qwen3-0.6B` NVDIMM: boot `194.66 ms`, `12/12` jader, `numa_maps` `N0=81920 N1=81920` (50/50), decode `16.26 tok/s`, prefill `22.12 tok/s`.
 13. **Úložiště na hostu, export `Qwen/Qwen3-30B-A3B` & nasazení Proxmox VE VM `252` (`asm-llm-30b-moe`):**
-    - Vytvořen 24 GiB thin LV `pve/aios-models` připojený do `/mnt/aios-models`; model `Qwen/Qwen3-30B-A3B` vyexportován ze všech 16 BF16 shardů / 18 867 tenzorů za `4977.43 s` do `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17 540 579 328` bajtů = `16 728.00 MiB`, zarovnáno na 2 MiB; `Q4_0` attn/128 expertů, `Q8_0` embed & oddělený `lm_head`, FP32 routery, FP16 KV-cache, `max_seq=8192`).
-    - Sestaveno tenké BIOS+UEFI ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=8192 think=0`).
+    - Vytvořen 24 GiB thin LV `pve/aios-models` připojený do `/mnt/aios-models`; model `Qwen/Qwen3-30B-A3B` vyexportován ze všech 16 BF16 shardů / 18 867 tenzorů za `4977.43 s` do `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17 540 579 328` bajtů = `16 728.00 MiB`, zarovnáno na 2 MiB; `Q4_0` attn/128 expertů, `Q8_0` embed & oddělený `lm_head`, FP32 routery, FP16 KV-cache, `max_seq=40960`).
+    - Sestaveno tenké BIOS+UEFI ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=40960 think=0`).
     - Vytvořena a spuštěna VM `252` (`asm-llm-30b-moe`, paralelně vedle nedotčené VM `250`): 12 fyzických jader (`2 sockety × 6 jader`, `--numa 1`), 8 GiB RAM (`4096M` na Node 0 + `4096M` na Node 1), NVDIMM `nv0` na fyzické adrese `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`).
-    - Přidán spouštěč `aios-30b.ps1` (volá `aios.ps1 --vmid 252`).
+    - Přidán spouštěč `aios-30b.ps1` (volá `aios.ps1 --vmid 252`) a práh auto-clear v `cli/aios_cli/app.py` upraven na `0.55 * ctx_max`.
 14. **Živé ověření VM `252`, CLI testy & úklid:**
-    - Na VM `252` ověřeno: boot `308.15 ms`, `12/12` jader, `Arena: 770 MiB`, `numa_maps` přesné rozdělení 50/50 (`N0=2141184 N1=2141184`), **prefill `5.20–6.05 tok/s`, decode `4.93–5.20 tok/s`**, koherentní český výstup a čisté jednozáběrové `<tool_call>` `write_file` přes `aios-cli`.
-    - `pytest cli/tests`: `39 passed`.
+    - Na VM `252` ověřeno: boot `2122.01 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` při `ctx=8192` / `Arena: 770 MiB`), `12/12` jader, `numa_maps` přesné rozdělení 50/50 (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.20 tok/s`**, koherentní český výstup a čisté jednozáběrové `<tool_call>` `write_file` přes `aios-cli`.
+    - `pytest cli/tests`: `40 passed`.
     - Dočasný build kontejner `CT 251` zastaven a odstraněn (`--purge`); VM `250` zůstala nedotčena (`running`).

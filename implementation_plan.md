@@ -33,11 +33,11 @@ Status: **Completed**
    - `scripts/verify_moe_ref.py`: ALL PASSED (`1T vs 12T max_abs_diff = 0.0`, `cos = 0.9999795` vs Quantized Ref, `8/8` greedy match, `cos = 0.9987612` vs Unquantized FP32 Ref).
    - 2-socket NUMA baseline on `Qwen3-0.6B` NVDIMM: boot `194.66 ms`, `12/12` cores, `numa_maps` `N0=81920 N1=81920` (50/50), decode `16.26 tok/s`, prefill `22.12 tok/s`.
 5. [x] **Host Storage, Model Export, Proxmox VE VM `252` & Launcher:**
-   - Provisioned 24 GiB thin LV `pve/aios-models` mounted at `/mnt/aios-models`; exported `Qwen/Qwen3-30B-A3B` across all 16 BF16 shards / 18,867 tensors in `4977.43 s` to `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17,540,579,328` bytes = `16,728.00 MiB`, 2 MiB-aligned; `Q4_0` attn/128 experts, `Q8_0` embed & untied `lm_head`, FP32 routers, FP16 KV-cache, `max_seq=8192`).
-   - Built thin BIOS+UEFI ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=8192 think=0`).
+   - Provisioned 24 GiB thin LV `pve/aios-models` mounted at `/mnt/aios-models`; exported `Qwen/Qwen3-30B-A3B` across all 16 BF16 shards / 18,867 tensors in `4977.43 s` to `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17,540,579,328` bytes = `16,728.00 MiB`, 2 MiB-aligned; `Q4_0` attn/128 experts, `Q8_0` embed & untied `lm_head`, FP32 routers, FP16 KV-cache, `max_seq=40960`).
+   - Built thin BIOS+UEFI ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=40960 think=0`).
    - Deployed VM `252` (`asm-llm-30b-moe`, alongside untouched running VM `250`): 12 physical cores (`2 sockets × 6 cores`, `--numa 1`), 8 GiB RAM (`4096M` bound to Node 0 + `4096M` bound to Node 1), NVDIMM `nv0` at physical `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`).
-   - Added `aios-30b.ps1` launcher (`aios.ps1 --vmid 252`).
+   - Added `aios-30b.ps1` launcher (`aios.ps1 --vmid 252`) and scaled `aios-cli` workflow auto-clear threshold to `0.55 * ctx_max`.
 6. [x] **Live Verification & Cleanup:**
-   - Verified VM `252`: boot `308.15 ms`, `12/12` cores, `Arena: 770 MiB`, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), prefill `5.20–6.05 tok/s`, decode `4.93–5.20 tok/s`, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
-   - Verified `pytest cli/tests`: `39 passed`.
+   - Verified VM `252`: boot `2122.01 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), prefill `5.19–6.05 tok/s`, decode `4.93–5.20 tok/s`, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
+   - Verified `pytest cli/tests`: `40 passed`.
    - Stopped and destroyed temporary `CT 251` (`--purge`); VM `250` undisturbed (`running`).

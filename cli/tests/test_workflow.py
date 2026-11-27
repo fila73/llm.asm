@@ -405,3 +405,37 @@ def test_workflow_command_toolbar_status_and_cli_flags(tmp_path: Path) -> None:
     args = parser.parse_args(["--mock", "--workflow", "fast", "--max-retries", "5"])
     assert args.workflow == "fast"
     assert args.max_retries == 5
+
+
+def test_workflow_auto_clear_scales_with_large_ctx_max(tmp_path: Path) -> None:
+    (tmp_path / "data.txt").write_text("abc\n", encoding="utf-8")
+    app, transport, _ = _make_workflow_app(tmp_path, workflow_mode="on", max_retries=2)
+    transport.ctx_max = 40960
+    transport.ctx_used = 2000
+    app.ctx_max = 40960
+    app.ctx_used = 2000
+    transport.canned_responses = [
+        "Guessing.",
+        '<tool_call>{"name":"search_text","arguments":{"path":"data.txt","pattern":"abc"}}</tool_call>',
+        "1 match.",
+        "OK",
+    ]
+    res = app.send_and_render("Search data.txt for abc")
+    assert res is not None
+    assert res.answer == "1 match."
+    assert "/clear" not in transport.sent_lines
+
+    app2, transport2, _ = _make_workflow_app(tmp_path, workflow_mode="on", max_retries=2)
+    transport2.ctx_max = 40960
+    transport2.ctx_used = 23000
+    app2.ctx_max = 40960
+    app2.ctx_used = 23000
+    transport2.canned_responses = [
+        "Guessing.",
+        '<tool_call>{"name":"search_text","arguments":{"path":"data.txt","pattern":"abc"}}</tool_call>',
+        "1 match.",
+        "OK",
+    ]
+    res2 = app2.send_and_render("Search data.txt for abc")
+    assert res2 is not None
+    assert "/clear" in transport2.sent_lines

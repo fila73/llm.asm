@@ -723,7 +723,7 @@ class AiosReplApp:
                         "echoed user question",
                         "echoed prompt",
                     }
-                    or self.ctx_used > 1100
+                    or self.ctx_used > int(self.ctx_max * 0.55)
                 ):
                     self.transport.send_line("/clear")
                     self.ctx_used = 0
