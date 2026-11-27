@@ -35,6 +35,9 @@ section .text
 
 global smp_init
 global tp_shutdown
+global tp_enter_idle
+global tp_wake_all
+global bsp_idle_wait
 global tp_matmul_q8_0
 global tp_matmul_q4_0
 global tp_matmul_f32
@@ -97,10 +100,11 @@ smp_init:
     mov     [rel g_smp_apic_base], rax
     mov     r13, rax                    ; r13 = apic_base
 
-    ; Software-enable Local APIC (SVR bit 8 = 0x100, spurious vector 0xFF)
+    ; Software-enable Local APIC (SVR bit 8 = 0x100, spurious vector 0xFF) & clear TPR
     mov     eax, [r13 + APIC_REG_SVR]
-    or      eax, 0x1FF
+    or      eax, 0x100 | IRQ_SPURIOUS_VEC
     mov     [r13 + APIC_REG_SVR], eax
+    mov     dword [r13 + APIC_REG_TPR], 0
 
     ; Read BSP Local APIC ID
     mov     eax, [r13 + APIC_REG_ID]
@@ -109,6 +113,30 @@ smp_init:
     movzx   rcx, al
     lea     rdx, [rel ap_started]
     mov     byte [rdx + rcx], 1
+
+    ; Calibrate BSP Local APIC Timer once for 2 ms one-shot wakeup
+    mov     dword [rel tp_idle_mode], 0
+    mov     dword [r13 + APIC_REG_TMR_DIV], 0x03     ; Divide by 16
+    mov     dword [r13 + APIC_REG_LVT_TMR], 0x10000  ; Masked, one-shot
+    mov     dword [r13 + APIC_REG_TMR_INIT], 0xFFFFFFFF
+
+    mov     rdi, 10000                               ; 10 ms PIT calibration window
+    call    pit_delay_us
+
+    mov     eax, [r13 + APIC_REG_TMR_CUR]
+    mov     ecx, 0xFFFFFFFF
+    sub     ecx, eax                                 ; elapsed ticks in 10 ms
+    mov     eax, ecx
+    xor     edx, edx
+    mov     ecx, 5
+    div     ecx                                      ; ticks_2ms = elapsed / 5
+    cmp     eax, 1000
+    jae     .apic_ticks_ok
+    mov     eax, 1000                                ; floor for slow QEMU TCG
+.apic_ticks_ok:
+    mov     dword [r13 + APIC_REG_TMR_INIT], 0       ; stop timer
+    mov     dword [r13 + APIC_REG_LVT_TMR], IRQ_WAKE_VEC
+    mov     [rel g_apic_ticks_2ms], eax
 
     ; If caller explicitly requested 1 thread, skip waking APs!
     cmp     r12, 1
@@ -618,9 +646,15 @@ ap_entry64:
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
 
+    ; Enable AP Local APIC (SVR |= 0x1FF) & clear TPR so Wake IPI (0x40) delivers
+    mov     rdx, [rel g_smp_apic_base]
+    mov     eax, [rdx + APIC_REG_SVR]
+    or      eax, 0x100 | IRQ_SPURIOUS_VEC
+    mov     [rdx + APIC_REG_SVR], eax
+    mov     dword [rdx + APIC_REG_TPR], 0
+
     ; Record own APIC ID in ap_started[] and announce online
-    mov     rax, [rel g_smp_apic_base]
-    mov     eax, [rax + APIC_REG_ID]
+    mov     eax, [rdx + APIC_REG_ID]
     shr     eax, 24
     lea     rcx, [rel ap_started]
     mov     byte [rcx + rax], 1
@@ -632,7 +666,14 @@ ap_entry64:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
     jne     .got_job
+    cmp     dword [rel tp_idle_mode], 0
+    jne     .ap_sleep
     pause
+    jmp     .worker_wait
+.ap_sleep:
+    sti
+    hlt
+    cli
     jmp     .worker_wait
 
 .got_job:
@@ -745,6 +786,72 @@ ap_entry64:
     jmp     .ap_halt
 
 ; ----------------------------------------------------------------------------
+; void tp_enter_idle(void) — instructs idle AP workers to enter HLT sleep
+; ----------------------------------------------------------------------------
+tp_enter_idle:
+    mov     dword [rel tp_idle_mode], 1
+    mfence
+    ret
+
+; ----------------------------------------------------------------------------
+; void tp_wake_all(void) — exits idle mode & broadcasts Wake IPI (0x40) to APs
+; Preserves rdi, rsi, rdx, rbx, rbp, r12-r15.
+; ----------------------------------------------------------------------------
+tp_wake_all:
+    cmp     dword [rel tp_idle_mode], 0
+    je      .fast_ret
+    mov     dword [rel tp_idle_mode], 0
+    mfence
+    cmp     dword [rel g_smp_online_cpus], 1
+    jle     .fast_ret
+    mov     r8, [rel g_smp_apic_base]
+    test    r8, r8
+    jz      .fast_ret
+
+    mov     ecx, 1000000
+.wait_pre:
+    test    dword [r8 + APIC_REG_ICR_LO], (1 << 12)
+    jz      .send_ipi
+    pause
+    dec     ecx
+    jnz     .wait_pre
+
+.send_ipi:
+    mov     dword [r8 + APIC_REG_ESR], 0
+    mov     dword [r8 + APIC_REG_ICR_HI], 0
+    mov     dword [r8 + APIC_REG_ICR_LO], 0x000C4000 | IRQ_WAKE_VEC
+
+    mov     ecx, 1000000
+.wait_post:
+    test    dword [r8 + APIC_REG_ICR_LO], (1 << 12)
+    jz      .fast_ret
+    pause
+    dec     ecx
+    jnz     .wait_post
+.fast_ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; void bsp_idle_wait(void) — arms 2ms one-shot APIC Timer & enters HLT
+; Clobbers only rax, rcx.
+; ----------------------------------------------------------------------------
+bsp_idle_wait:
+    mov     ecx, [rel g_apic_ticks_2ms]
+    test    ecx, ecx
+    jz      .fallback_pause
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .fallback_pause
+    mov     dword [rax + APIC_REG_TMR_INIT], ecx
+    sti
+    hlt
+    cli
+    ret
+.fallback_pause:
+    pause
+    ret
+
+; ----------------------------------------------------------------------------
 ; void tp_shutdown(void) — halts all AP workers cleanly
 ; ----------------------------------------------------------------------------
 tp_shutdown:
@@ -752,6 +859,7 @@ tp_shutdown:
     jle     .ret
     mov     dword [rel tp_stop], 1
     lock inc dword [rel tp_gen]
+    call    tp_wake_all
 .ret:
     ret
 
@@ -1080,6 +1188,7 @@ section .bss
 alignb 64
 tp_gen:            resd 1
 tp_stop:           resd 1
+tp_idle_mode:      resd 1
 tp_job_type:       resd 1
 tp_n_threads:      resq 1
 tp_W:              resq 1
@@ -1095,6 +1204,7 @@ alignb 64
 g_smp_apic_base:   resq 1
 g_smp_total_cpus:  resd 1
 g_smp_online_cpus: resd 1
+g_apic_ticks_2ms:  resd 1
 smp_next_tid:      resd 1
 n_ap_ids:          resd 1
 bsp_apic_id:       resb 1

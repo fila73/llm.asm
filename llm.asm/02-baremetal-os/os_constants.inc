@@ -63,10 +63,20 @@
 ; --- Local APIC MMIO ---
 %define APIC_DEFAULT_BASE   0xFEE00000
 %define APIC_REG_ID         0x020
+%define APIC_REG_TPR        0x080
+%define APIC_REG_EOI        0x0B0
 %define APIC_REG_SVR        0x0F0
 %define APIC_REG_ESR        0x280
 %define APIC_REG_ICR_LO     0x300
 %define APIC_REG_ICR_HI     0x310
+%define APIC_REG_LVT_TMR    0x320
+%define APIC_REG_TMR_INIT   0x380
+%define APIC_REG_TMR_CUR    0x390
+%define APIC_REG_TMR_DIV    0x3E0
+
+; --- Interrupt / IPI Vectors ---
+%define IRQ_WAKE_VEC        0x40
+%define IRQ_SPURIOUS_VEC    0xFF
 
 ; --- SMP AP Trampoline physical addresses (low memory < 1 MiB) ---
 %define TRAMP_BASE          0x00008000

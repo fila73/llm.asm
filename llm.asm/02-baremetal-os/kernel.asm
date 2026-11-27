@@ -44,6 +44,8 @@ extern mem_init
 extern smp_init
 extern acpi_find_nvdimm
 extern tp_shutdown
+extern tp_enter_idle
+extern tp_wake_all
 extern model_init
 extern transformer_forward
 extern tok_build_chat_prompt
@@ -276,6 +278,7 @@ kernel_main:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
 
+    call    tp_enter_idle
     lea     rdi, [rel g_line_buf]
     mov     rsi, LINE_BUF_SIZE
     call    console_readline
@@ -486,6 +489,9 @@ run_inference:
     sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
 
     mov     [rel cur_show_ttft], esi
+    mov     rbx, rdi
+    call    tp_wake_all
+    mov     rdi, rbx
     lea     rbp, [rel g_ctx]
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
