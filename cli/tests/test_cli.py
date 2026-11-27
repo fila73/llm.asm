@@ -579,3 +579,36 @@ def test_sampling_commands_temp_topp_seed_and_cli_flags(tmp_path: Path) -> None:
     assert "DIRECT·T:" not in app._bottom_toolbar("", width=180).value
     assert app.handle_input("/status") is True
     assert "temp=0.00 · topp=0.90 · seed=987654321" in out_buf.getvalue()
+
+
+def test_font_setup_dynamic_repo_root_and_wt_profile(tmp_path: Path) -> None:
+    import json
+    from aios_cli.font_setup import WT_PROFILE_GUID, _update_windows_terminal_profile
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"profiles": {"list": []}}), encoding="utf-8")
+    repo_root = tmp_path / "my clone"
+    repo_root.mkdir()
+
+    res1 = _update_windows_terminal_profile(
+        "Obel Mono",
+        settings_path=settings_path,
+        repo_root=repo_root,
+    )
+    assert res1["wt_profile_status"] == "added"
+    assert res1["wt_backup_created"] is True
+    assert (tmp_path / "settings.json.aios.bak").exists()
+
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    prof = next(p for p in saved["profiles"]["list"] if p["guid"] == WT_PROFILE_GUID)
+    assert prof["startingDirectory"] == str(repo_root.resolve())
+    assert str((repo_root / "aios.ps1").resolve()) in prof["commandline"]
+    assert prof["font"]["face"] == "Obel Mono"
+
+    res2 = _update_windows_terminal_profile(
+        "Obel Mono",
+        settings_path=settings_path,
+        repo_root=repo_root,
+    )
+    assert res2["wt_profile_status"] == "updated"
+    assert res2["wt_backup_created"] is False

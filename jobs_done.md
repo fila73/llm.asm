@@ -86,3 +86,6 @@
     - V `aios-cli` doplněny příkazy, `--temp`/`--topp`/`--seed` přepínače, zobrazení v `/status` a statusbaru (`T:...` při `temp > 0`), prošlo `49 passed` v `pytest cli/tests` a živě ověřeny rozdílné výstupy na VM `252` s `temp=0.7 topp=0.9 seed=random`.
 21. **GitHub fork [`fila73/llm.asm`](https://github.com/fila73/llm.asm) (`alesha-pro/llm.asm` @ `48feccbfd`)**:
     - Vytvořen veřejný GitHub fork `https://github.com/fila73/llm.asm` nad upstream commitem `48feccbfd57cb669440f31ff64958d95bb8b848e` s čistým root layoutem na větvi `main` (zachovávajícím upstream historii + `cli/`, `docs/`, `aios*.ps1`, `README*.md`).
+22. **Automatický bootstrap při prvním spuštění & přenositelnost (`aios.ps1`, `aios-wt.ps1`, `cli/aios_cli/font_setup.py`)**:
+    - `aios.ps1` při chybějícím `cli\.venv` automaticky vyhledá Python >= 3.11, vytvoří virtualenv, nainstaluje `aios-cli` a při absenci `ObelMono*.ttf` spustí `aios_cli.font_setup` (nefatálně při offline selhání; kompatibilní s PowerShell 5.1 i 7).
+    - `font_setup.py` dynamicky odvozuje kořen repozitáře (`_default_repo_root`) i dostupný shell (`pwsh.exe`/`powershell.exe`) místo pevných cest; přidán unit test (`50 passed` v `pytest cli/tests`) i izolovaný smoke test `aios-30b.ps1 --help` bez `.venv`.
