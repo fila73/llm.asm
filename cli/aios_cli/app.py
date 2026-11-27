@@ -60,7 +60,7 @@ from .workflow import (
 
 LOCAL_COMMANDS: dict[str, str] = {
     "/copy": "Zkopíruje nebo uloží odpověď / code bloky (/copy [code [n|all|*] [soubor]])",
-    "/render": "Vykreslí celou poslední odpověď v plném Rich Markdownu",
+    "/render": "Vykreslí poslední odpověď v Rich Markdownu (/render [on|off] přepíná auto-render)",
     "/save": "Uloží celou konverzaci jako Markdown (/save [soubor.md])",
     "/export": "Uloží JSON přepis konverzace (/export [soubor.json])",
     "/file": "Načte lokální soubor jako prompt (/file <cesta>)",
@@ -256,11 +256,13 @@ class AiosReplApp:
         max_tool_steps: int = 4,
         workflow_mode: str = "on",
         max_retries: int = 3,
+        auto_render: bool = True,
     ) -> None:
         if workflow_mode not in {"on", "fast", "off"}:
             raise ValueError(f"Invalid workflow_mode: {workflow_mode!r}")
         self.transport: SerialTransport = transport or BareMetalSerialTransport()
         self.raw_mode = raw_mode
+        self.auto_render = auto_render
         model_label, default_ctx_max = VM_DEFAULTS.get(
             transport.vmid, ("Bare-Metal LLM", 2048)
         )
@@ -370,12 +372,24 @@ class AiosReplApp:
         result = self.transport.send_line(line, on_chunk=renderer.feed)
         renderer.finish(result.answer)
 
-        if result.stats is not None:
-            self.console.print(format_stats_footer(result.stats, result.elapsed_s))
-        self.console.print()
-
         final_display = expand_shortcodes(result.answer)
         think_txt, ans_txt, _ = split_think_and_answer(final_display)
+
+        if self.auto_render and not self.raw_mode and (think_txt or ans_txt):
+            self.console.rule("Markdown", style="dim cyan")
+            self.console.print(
+                render_turn_group(
+                    think_txt,
+                    ans_txt,
+                    False,
+                    False,
+                    result.stats,
+                    result.elapsed_s,
+                )
+            )
+        elif result.stats is not None:
+            self.console.print(format_stats_footer(result.stats, result.elapsed_s))
+        self.console.print()
 
         if result.stats is not None:
             self.ctx_used = result.stats.ctx_used
@@ -803,6 +817,18 @@ class AiosReplApp:
             return True
 
         if cmd == "/render":
+            render_arg = arg.strip().lower()
+            if render_arg == "on":
+                self.auto_render = True
+                self.console.print("[cyan]Automatické vykreslení Markdownu po odpovědi: ON[/cyan]")
+                return True
+            if render_arg == "off":
+                self.auto_render = False
+                self.console.print("[cyan]Automatické vykreslení Markdownu po odpovědi: OFF[/cyan]")
+                return True
+            if render_arg:
+                self.console.print("[yellow]Použití: /render [on|off][/yellow]")
+                return True
             if not self.last_answer and not self.last_think:
                 self.console.print("[yellow]Zatím není žádná odpověď k vykreslení.[/yellow]")
                 return True
@@ -915,7 +941,7 @@ class AiosReplApp:
                 f"think={'ON' if self.think_mode else 'OFF'} · "
                 f"tools={tools_state} · "
                 f"WF:{self.workflow_mode.upper()} · "
-                f"view={'RAW' if self.raw_mode else 'MD'} · last={lat}"
+                f"view={'RAW' if self.raw_mode else 'MD'} · auto_render={'ON' if self.auto_render else 'OFF'} · last={lat}"
             )
             return True
 
@@ -979,7 +1005,7 @@ class AiosReplApp:
     def _bottom_toolbar(self, buffer_text: str, width: int | None = None) -> HTML:
         byte_len = len(prepare_serial_line(expand_shortcodes(buffer_text))[0].encode("utf-8"))
         mode_think = "THINK" if self.think_mode else "DIRECT"
-        mode_view = "RAW" if self.raw_mode else "MD"
+        mode_view = "RAW" if self.raw_mode else ("MD+R" if self.auto_render else "MD")
         mode_tools = (
             "TOOLS:OFF"
             if not self.tools_enabled

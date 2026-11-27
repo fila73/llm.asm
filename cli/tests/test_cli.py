@@ -448,9 +448,9 @@ def test_bottom_toolbar_right_aligns_cwd_and_truncates(tmp_path: Path) -> None:
         cwd=sub,
     )
 
-    wide = app._bottom_toolbar("", width=230).value
+    wide = app._bottom_toolbar("", width=250).value
     plain_wide = re.sub(r"</?b>", "", wide)
-    assert len(plain_wide) == 230
+    assert len(plain_wide) == 250
     assert plain_wide.endswith(f" {sub} ")
     assert "  " in plain_wide  # padded gap before right-aligned path
 
@@ -494,3 +494,51 @@ def test_copy_code_all_and_save_to_file(tmp_path: Path, monkeypatch: pytest.Monk
     saved_all = tmp_path / "all blocks.txt"
     assert saved_all.is_file()
     assert saved_all.read_text(encoding="utf-8") == "print('mandel')\n\npython mandel.py\n"
+
+
+def test_auto_render_default_and_toggle_and_idle_timeout_script(tmp_path: Path) -> None:
+    from aios_cli.__main__ import build_parser
+    from aios_cli.transport import _build_remote_relay_script
+
+    script = _build_remote_relay_script(252, "aGVsbG8=", timeout=120.0, max_total_timeout=1800.0)
+    assert "idle_deadline = time.monotonic() + idle_timeout" in script
+    assert "total_deadline = now + max_total_timeout" in script
+
+    parser = build_parser()
+    parsed = parser.parse_args(["--mock", "--no-auto-render", "--timeout", "300"])
+    assert parsed.no_auto_render is True
+    assert parsed.timeout == 300.0
+
+    transport = MockTransport()
+    transport.canned_responses = ["**First** :rocket:", "**Second** :rocket:"]
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=transport,
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=120)
+    assert app.auto_render is True
+    assert "MD+R" in app._bottom_toolbar("", width=180).value
+
+    assert app.run_once("p1") == 0
+    out1 = out_buf.getvalue()
+    assert "Markdown" in out1
+    assert "First 🚀" in out1
+
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    assert app.handle_input("/render off") is True
+    assert app.auto_render is False
+    assert "MD " in app._bottom_toolbar("", width=180).value or "| MD |" in app._bottom_toolbar("", width=180).value
+
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    assert app.run_once("p2") == 0
+    out2 = out_buf.getvalue()
+    assert "**Second** 🚀" in out2
+    assert "Markdown" not in out2
+
+    assert app.handle_input("/render on") is True
+    assert app.auto_render is True

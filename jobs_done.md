@@ -78,3 +78,6 @@
 18. **Aktuální cesta vpravo ve statusbaru & `/copy code [n|all|*] [soubor]` (`cli/aios_cli/app.py`, `cli/tests/test_cli.py`)**:
     - Do `_bottom_toolbar` doplněna aktuální pracovní cesta (`tool_executor.cwd`) zarovnaná doprava s chytrým ořezem zleva (`…`) na užších terminálech.
     - `/copy code` nyní podporuje index od konce (`n`), všechny bloky (`all` / `*`) i volitelné uložení vybraného bloku/bloků přímo do souboru relativně vůči aktuálnímu `cwd`.
+19. **Idle sériový timeout & automatický `/render` po odpovědi (`cli/aios_cli/transport.py`, `app.py`, `__main__.py`)**:
+    - V `_build_remote_relay_script` přepnut pevný `120s` celkový timeout na `idle_timeout` (`120s` bez nových bajtů, resetovaný každým příchozím chunkem, max celkový strop `1800s`), doplněny CLI přepínače `--timeout` a `--no-auto-render`.
+    - Automatický `/render` (`Rich Markdown` po dokončení streamu) zapnut jako výchozí (`MD+R` ve statusbaru) s přepínáním přes `/render on|off` (`48 passed` v `pytest cli/tests`).

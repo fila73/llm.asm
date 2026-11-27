@@ -172,7 +172,12 @@ def clean_serial_output(
     return answer, stats
 
 
-def _build_remote_relay_script(vmid: int, payload_b64: str, timeout: float) -> str:
+def _build_remote_relay_script(
+    vmid: int,
+    payload_b64: str,
+    timeout: float,
+    max_total_timeout: float = 1800.0,
+) -> str:
     """Build a self-contained Python UNIX-socket relay script for Proxmox host."""
     sock_path = f"/var/run/qemu-server/{vmid}.serial0"
     return f"""
@@ -180,7 +185,8 @@ import base64, select, socket, sys, time
 
 sock_path = {sock_path!r}
 payload = base64.b64decode({payload_b64!r})
-timeout = {timeout!r}
+idle_timeout = {timeout!r}
+max_total_timeout = {max_total_timeout!r}
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(5.0)
@@ -201,25 +207,32 @@ while time.monotonic() < drain_deadline:
         break
 
 sock.setblocking(True)
-sock.settimeout(timeout)
+sock.settimeout(idle_timeout)
 sock.sendall(payload + b"\\r\\n")
 
 buf = bytearray()
 prompt = b"asm-llm> "
-deadline = time.monotonic() + timeout
+now = time.monotonic()
+idle_deadline = now + idle_timeout
+total_deadline = now + max_total_timeout
 out = sys.stdout.buffer
 
 while True:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError(f"Timed out waiting for asm-llm> prompt after {{timeout}}s")
-    sock.settimeout(min(remaining, 1.0))
+    now = time.monotonic()
+    remaining_idle = idle_deadline - now
+    remaining_total = total_deadline - now
+    if remaining_idle <= 0:
+        raise TimeoutError(f"Timed out waiting for asm-llm> output (idle > {{idle_timeout}}s)")
+    if remaining_total <= 0:
+        raise TimeoutError(f"Timed out waiting for asm-llm> prompt (total > {{max_total_timeout}}s)")
+    sock.settimeout(min(remaining_idle, remaining_total, 1.0))
     try:
         chunk = sock.recv(4096)
     except socket.timeout:
         continue
     if not chunk:
         break
+    idle_deadline = time.monotonic() + idle_timeout
     buf.extend(chunk)
     out.write(chunk)
     out.flush()
@@ -239,11 +252,13 @@ class BareMetalSerialTransport:
         user: str = "root",
         vmid: int = 250,
         timeout: float = 120.0,
+        max_total_timeout: float = 1800.0,
     ) -> None:
         self.host = host
         self.user = user
         self.vmid = vmid
         self.timeout = timeout
+        self.max_total_timeout = max_total_timeout
 
     @property
     def target(self) -> str:
@@ -266,7 +281,9 @@ class BareMetalSerialTransport:
     ) -> TurnResult:
         """Send one command/prompt line and stream output until `asm-llm> ` returns."""
         payload_b64 = base64.b64encode(line.encode("utf-8")).decode("ascii")
-        script = _build_remote_relay_script(self.vmid, payload_b64, self.timeout)
+        script = _build_remote_relay_script(
+            self.vmid, payload_b64, self.timeout, self.max_total_timeout
+        )
 
         start = time.monotonic()
         proc = subprocess.Popen(

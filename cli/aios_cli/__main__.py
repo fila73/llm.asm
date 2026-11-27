@@ -20,6 +20,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vmid", type=int, default=250, help="Proxmox VM ID (default: 250)")
     parser.add_argument("--once", default=None, help="Send a single prompt and exit")
     parser.add_argument("--raw", action="store_true", help="Disable Markdown rendering and show raw output")
+    parser.add_argument(
+        "--no-auto-render",
+        action="store_true",
+        help="Disable automatic full Rich Markdown post-render after each reply",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Idle serial stall timeout in seconds (default: 120.0)",
+    )
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
     parser.add_argument("--install-font", action="store_true", help="Install Obel Mono font and exit")
     parser.add_argument("--mock", action="store_true", help="Use offline mock transport instead of SSH")
@@ -68,7 +79,12 @@ def main(argv: list[str] | None = None) -> int:
     transport = (
         MockTransport(host=args.host, user=args.user, vmid=args.vmid)
         if args.mock
-        else BareMetalSerialTransport(host=args.host, user=args.user, vmid=args.vmid)
+        else BareMetalSerialTransport(
+            host=args.host,
+            user=args.user,
+            vmid=args.vmid,
+            timeout=max(5.0, args.timeout),
+        )
     )
     app = AiosReplApp(
         transport=transport,
@@ -79,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         cwd=Path(args.cwd) if args.cwd else None,
         workflow_mode=args.workflow,
         max_retries=max(1, args.max_retries),
+        auto_render=not args.no_auto_render,
     )
 
     if args.once is not None:
