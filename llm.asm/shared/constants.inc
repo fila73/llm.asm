@@ -100,6 +100,12 @@
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
 
+; --- Thread Pool Job Types ---
+%define TP_JOB_Q8_0         0
+%define TP_JOB_Q4_0         1
+%define TP_JOB_GQA          2
+%define TP_JOB_F32          3
+
 ; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
 %define CTX_MMAP_BASE       0
 %define CTX_MMAP_SIZE       8
