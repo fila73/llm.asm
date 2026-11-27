@@ -74,4 +74,7 @@
 17. **Bezblikový append-only streaming, `/render` a indexované `/copy code [n]` v `aios-cli`:**
     - V `cli/aios_cli/markdown_view.py` přidán `AppendOnlyStreamRenderer` se stavovým automatem (`prose` / `think` / `code`), jednořádkovým indikátorem čekání (`\r\x1b[2K`), držením neúplných `<think>`/`</think>`/```` ``` ````/`:shortcode:` prefixů, oddělovači code bloků a zachováním dosavadního `render_turn_group`.
     - V `cli/aios_cli/app.py` nahrazeno `rich.live.Live` za `AppendOnlyStreamRenderer`, přidán příkaz `/render` (`last_think` + `last_answer`) a rozšířeno `/copy [code [n]]` (`n=0` poslední blok, `n=1` předposlední…).
-    - Přidány unit testy do `cli/tests/test_cli.py` (`45 passed` v `pytest cli/tests`) včetně ochrany proti úniku neúplného sériového echa/telemetrie při streamingu.
+    - Přidány unit testy do `cli/tests/test_cli.py` (`47 passed` v `pytest cli/tests`) včetně ochrany proti úniku neúplného sériového echa/telemetrie při streamingu.
+18. **Aktuální cesta vpravo ve statusbaru & `/copy code [n|all|*] [soubor]` (`cli/aios_cli/app.py`, `cli/tests/test_cli.py`)**:
+    - Do `_bottom_toolbar` doplněna aktuální pracovní cesta (`tool_executor.cwd`) zarovnaná doprava s chytrým ořezem zleva (`…`) na užších terminálech.
+    - `/copy code` nyní podporuje index od konce (`n`), všechny bloky (`all` / `*`) i volitelné uložení vybraného bloku/bloků přímo do souboru relativně vůči aktuálnímu `cwd`.

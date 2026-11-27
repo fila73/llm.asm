@@ -436,3 +436,61 @@ def test_streaming_clean_serial_holds_partial_echo_and_telemetry() -> None:
     assert stats is not None
     assert stats.ctx_max == 40960
     assert buf.getvalue() == "Podzimní dešť\nlistí padá.\n"
+
+
+def test_bottom_toolbar_right_aligns_cwd_and_truncates(tmp_path: Path) -> None:
+    sub = tmp_path / "proj" / "sub"
+    sub.mkdir(parents=True)
+    app = AiosReplApp(
+        transport=MockTransport(vmid=252),
+        no_color=True,
+        history_path=tmp_path / "hist",
+        cwd=sub,
+    )
+
+    wide = app._bottom_toolbar("", width=180).value
+    plain_wide = re.sub(r"</?b>", "", wide)
+    assert len(plain_wide) == 180
+    assert plain_wide.endswith(f" {sub} ")
+    assert "  " in plain_wide  # padded gap before right-aligned path
+
+    narrow = app._bottom_toolbar("", width=120).value
+    plain_narrow = re.sub(r"</?b>", "", narrow)
+    assert len(plain_narrow) == 120
+    assert "…" in plain_narrow
+    assert plain_narrow.rstrip().endswith(sub.name)
+
+
+def test_copy_code_all_and_save_to_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr("aios_cli.app.copy_to_clipboard", lambda text: copied.append(text) or True)
+
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=MockTransport(),
+        no_color=True,
+        history_path=tmp_path / "hist",
+        cwd=tmp_path,
+        tools_enabled=False,
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=120)
+    app.last_answer = (
+        "Script:\n```python\nprint('mandel')\n```\n"
+        "Run:\n```powershell\npython mandel.py\n```\n"
+    )
+
+    assert app.handle_input("/copy code all") is True
+    assert copied[-1] == "print('mandel')\n\npython mandel.py"
+
+    assert app.handle_input("/copy code *") is True
+    assert copied[-1] == "print('mandel')\n\npython mandel.py"
+
+    assert app.handle_input("/copy code 1 scripts\\mandel.py") is True
+    saved_one = tmp_path / "scripts" / "mandel.py"
+    assert saved_one.is_file()
+    assert saved_one.read_text(encoding="utf-8") == "print('mandel')\n"
+
+    assert app.handle_input('/copy code * "all blocks.txt"') is True
+    saved_all = tmp_path / "all blocks.txt"
+    assert saved_all.is_file()
+    assert saved_all.read_text(encoding="utf-8") == "print('mandel')\n\npython mandel.py\n"

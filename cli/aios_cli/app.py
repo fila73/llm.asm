@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Iterable
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.application.current import get_app_or_none
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
@@ -56,7 +59,7 @@ from .workflow import (
 )
 
 LOCAL_COMMANDS: dict[str, str] = {
-    "/copy": "Zkopíruje poslední odpověď nebo n-tý code blok od konce (/copy [code [n]])",
+    "/copy": "Zkopíruje nebo uloží odpověď / code bloky (/copy [code [n|all|*] [soubor]])",
     "/render": "Vykreslí celou poslední odpověď v plném Rich Markdownu",
     "/save": "Uloží celou konverzaci jako Markdown (/save [soubor.md])",
     "/export": "Uloží JSON přepis konverzace (/export [soubor.json])",
@@ -819,41 +822,72 @@ class AiosReplApp:
             if not self.last_answer:
                 self.console.print("[yellow]Zatím není žádná odpověď ke zkopírování.[/yellow]")
                 return True
-            copy_parts = arg.split()
-            if copy_parts and copy_parts[0].lower() == "code":
-                if len(copy_parts) == 1:
-                    n = 0
-                elif len(copy_parts) == 2 and copy_parts[1].isdigit():
-                    n = int(copy_parts[1])
+            usage_msg = (
+                "[yellow]Použití: /copy [code [n|all|*] [soubor]] "
+                "(n=0 poslední blok, n=1 předposlední, all/* všechny bloky)[/yellow]"
+            )
+            head_parts = arg.split(maxsplit=1)
+            target_file: Path | None = None
+            if head_parts and head_parts[0].lower() == "code":
+                rest = head_parts[1].strip() if len(head_parts) > 1 else ""
+                if not rest:
+                    selector = "0"
+                    raw_file = ""
                 else:
-                    self.console.print(
-                        "[yellow]Použití: /copy [code [n]] (n=0 poslední blok, n=1 předposlední...)[/yellow]"
-                    )
+                    sub_parts = rest.split(maxsplit=1)
+                    selector = sub_parts[0]
+                    raw_file = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+
+                is_all = selector.lower() in {"all", "*"}
+                if not is_all and not selector.isdigit():
+                    self.console.print(usage_msg)
                     return True
+
+                if raw_file:
+                    clean_path = raw_file.strip('"').strip("'")
+                    candidate = Path(clean_path)
+                    target_file = (
+                        candidate if candidate.is_absolute() else (self.tool_executor.cwd / candidate)
+                    )
+
                 blocks = extract_code_blocks(self.last_answer)
                 if not blocks:
                     self.console.print("[yellow]V poslední odpovědi není žádný code blok.[/yellow]")
                     return True
-                if n >= len(blocks):
-                    self.console.print(
-                        f"[yellow]Code blok #{n} od konce neexistuje (dostupné: 0..{len(blocks) - 1}, celkem {len(blocks)}).[/yellow]"
-                    )
-                    return True
-                lang, payload = blocks[len(blocks) - 1 - n]
-                success_msg = (
-                    f"[green]Code blok #{n} od konce ({lang or 'text'}, z {len(blocks)}) "
-                    f"zkopírován do schránky ({len(payload)} znaků).[/green]"
-                )
-            elif copy_parts:
-                self.console.print(
-                    "[yellow]Použití: /copy [code [n]] (n=0 poslední blok, n=1 předposlední...)[/yellow]"
-                )
+
+                if is_all:
+                    payload = "\n\n".join(code for _, code in blocks)
+                    label = f"Všechny code bloky ({len(blocks)})"
+                else:
+                    n = int(selector)
+                    if n >= len(blocks):
+                        self.console.print(
+                            f"[yellow]Code blok #{n} od konce neexistuje (dostupné: 0..{len(blocks) - 1}, celkem {len(blocks)}).[/yellow]"
+                        )
+                        return True
+                    lang, payload = blocks[len(blocks) - 1 - n]
+                    label = f"Code blok #{n} od konce ({lang or 'text'}, z {len(blocks)})"
+            elif head_parts:
+                self.console.print(usage_msg)
                 return True
             else:
                 payload = self.last_answer
-                success_msg = f"[green]Poslední odpověď zkopírována do schránky ({len(payload)} znaků).[/green]"
+                label = "Poslední odpověď"
+
+            if target_file is not None:
+                try:
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    text_out = payload if payload.endswith("\n") else payload + "\n"
+                    target_file.write_text(text_out, encoding="utf-8")
+                except OSError as exc:
+                    self.console.print(f"[red]Nepodařilo se uložit soubor {target_file}: {exc}[/red]")
+                    return True
+                written = len(text_out.encode("utf-8"))
+                self.console.print(f"[green]{label} uložen do {target_file} ({written} B).[/green]")
+                return True
+
             if copy_to_clipboard(payload):
-                self.console.print(success_msg)
+                self.console.print(f"[green]{label} zkopírován(a) do schránky ({len(payload)} znaků).[/green]")
             else:
                 self.console.print("[red]Nepodařilo se zapsat do schránky.[/red]")
             return True
@@ -931,7 +965,18 @@ class AiosReplApp:
         self.send_and_render(raw_input)
         return True
 
-    def _bottom_toolbar(self, buffer_text: str) -> HTML:
+    def _terminal_columns(self) -> int:
+        app = get_app_or_none()
+        if app is not None:
+            try:
+                cols = int(app.output.get_size().columns)
+                if cols > 0:
+                    return cols
+            except Exception:
+                pass
+        return shutil.get_terminal_size(fallback=(120, 24)).columns
+
+    def _bottom_toolbar(self, buffer_text: str, width: int | None = None) -> HTML:
         byte_len = len(prepare_serial_line(expand_shortcodes(buffer_text))[0].encode("utf-8"))
         mode_think = "THINK" if self.think_mode else "DIRECT"
         mode_view = "RAW" if self.raw_mode else "MD"
@@ -946,12 +991,27 @@ class AiosReplApp:
             if self.submit_with_enter_ref[0]
             else "Enter=nový řádek · Alt+Enter=odeslat"
         )
-        return HTML(
-            f" <b>VM {self.transport.vmid}@{self.transport.host}</b> | "
+        left_plain = (
+            f" VM {self.transport.vmid}@{self.transport.host} | "
             f"ctx {self.ctx_used}/{self.ctx_max} | "
             f"{mode_think} | {mode_view} | {mode_tools} | {mode_wf} | "
-            f"{byte_len} B/1023 | {hint} "
+            f"{byte_len} B/1023 | {hint}"
         )
+        left_html = (
+            f" <b>VM {html.escape(str(self.transport.vmid))}@{html.escape(self.transport.host)}</b> | "
+            f"ctx {self.ctx_used}/{self.ctx_max} | "
+            f"{mode_think} | {mode_view} | {mode_tools} | {mode_wf} | "
+            f"{byte_len} B/1023 | {html.escape(hint)}"
+        )
+
+        cwd_str = str(self.tool_executor.cwd)
+        cols = width if width is not None else self._terminal_columns()
+        avail = cols - len(left_plain) - 2
+        if avail >= 6:
+            right_text = cwd_str if len(cwd_str) <= avail else f"…{cwd_str[-(avail - 1):]}"
+            gap = max(1, cols - len(left_plain) - len(right_text) - 1)
+            return HTML(f"{left_html}{' ' * gap}{html.escape(right_text)} ")
+        return HTML(f"{left_html} | {html.escape(cwd_str)} ")
 
     def run_once(self, prompt: str) -> int:
         """Run a single prompt non-interactively and exit."""
