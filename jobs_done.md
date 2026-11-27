@@ -35,3 +35,30 @@
    - Implementováno vícekolové workflow v `cli/aios_cli/workflow.py` (`detect_task_hints` → spuštění toolu → deterministická + LLM sanity kontrola → automatický retry až 3× s auto-`/clear` při plném kontextu).
    - Propojeno s `app.py` (`/tools`, `/workflow`, `/cwd`, `/ps`, `/ps!`, `/read`) a `__main__.py` (`--no-tools`, `--auto-approve`, `--cwd`, `--workflow`, `--max-retries`).
    - Ověřeno 36 unit testy (`pytest`: `test_cli.py` + `test_tools.py` + `test_workflow.py`) i živě proti VM `250`.
+
+## 2026-11-27 — Bare-Metal `Qwen/Qwen3-30B-A3B` MoE `Q4_0` & 2-Socket NUMA (VM `252`)
+
+9. **OS rozšíření pro >4 GiB RAM, ACPI NFIT NVDIMM & 2-socket NUMA (`llm.asm/`, commit `6bd359b`):**
+   - `02-baremetal-os/boot.asm`: Přidáno `1 GiB` huge-page mapování (`CPUID 0x80000001` EDX bit 26 `PDPE1GB`) pro `4..512 GiB` (`pdpt_table[4..511]`, příznaky `0x83`) při zachování `2 MiB` stránek (`0..4 GiB`, UC `0x9B` na `0xFE000000..0xFFFFFFFF`).
+   - `02-baremetal-os/runtime.asm`: 64bitová inicializace E820/areny akceptující paměť `>= 0x100000000` (do `512 GiB`) při zachování PCI/APIC MMIO okna `[0xF0000000, 0x100000000)`; podpora hex `0x...` v `parse_u64`.
+   - `02-baremetal-os/smp.asm`: Generický `acpi_find_table` (strop `512 GiB`), `acpi_find_nvdimm` parsující ACPI `"NFIT"` SPA Range Type 0 s Persistent Memory GUID (`66F0D379-B4F3-4074-AC43-0D3318B78CDB`), `500 ms` timeout čekání na start AP jader a explicitní `tp_job_type` dispatch (`TP_JOB_Q8_0`, `TP_JOB_Q4_0`, `TP_JOB_GQA`, `TP_JOB_F32`).
+   - `02-baremetal-os/kernel.asm`, `scripts/mkiso.sh`, `Makefile`: Podpora `model_addr=`/`model_size=`, řetězec načítání `Multiboot -> model_addr -> ACPI NFIT NVDIMM`, dynamický banner (`n_layers`, `Q4_0`/`Q8_0`, `MoE`, `ctx`), tenké ISO `MODEL_BIN=none` a cíl `os-run-nvdimm`.
+10. **AVX1+SSSE3+F16C `Q4_0` kernely, FP16 KV-cache & MoE top-k (`llm.asm/`, commit `f7072b5`):**
+    - `shared/matmul.asm`, `shared/math.asm`, `shared/threads.asm`: Implementováno `matmul_q4_0_range` (per-row split `Q4_0` + FP16 škály, 4-row register-blocked + `q8_xsum` offset), `dequant_row_q4_0`, FP16 KV-cache `dot_f32_f16_avx2` & `saxpy_f32_f16_avx2`, FP32 `matmul_f32_range` a `moe_topk_select` (včetně `norm_topk_prob`).
+11. **`.asmbin` v3, oddělený `lm_head`, FP16 KV-cache, MoE dispatch & nástroje (`llm.asm/`, commit `73df004`):**
+    - `shared/constants.inc`, `shared/transformer.asm`: 128bajtová hlavička v3 (`HDR_OFF_LM_HEAD`, `HDR_N_EXPERTS`, `HDR_TOP_K`, nové příznaky `HDR_FLAGS` pro `Q4_0`, `NORM_TOPK_PROB`, `MOE`, `LM_HEAD_Q8`, `EMB_Q8`, `KV_FP16`), oddělený `lm_head`, FP16 KV-cache (`vcvtps2ph`), MoE router + top-k expert SwiGLU dispatch.
+    - Přidány skripty `llm.asm/scripts/export_moe_q4.py` (čistě NumPy streamovací exportér) a `llm.asm/scripts/verify_moe_ref.py` (syntetický referenční verifikátor).
+12. **ISA audit, matematické a MoE testy & 2-socket NUMA baseline (`Qwen3-0.6B`):**
+    - `objdump -d` audit potvrdil `0` AVX2/FMA instrukcí (`AVX1=1`).
+    - `scripts/test_math.py`: VŠE PROŠLO (`dequant_row_q4_0 = 0.000e+00`, `matmul_q4_0 = 0.000e+00`, `dot_f32_f16 = 3.037e-06`, `saxpy_f32_f16 = 0.000e+00`, `matmul_f32_range = 1.907e-06`).
+    - `scripts/verify_moe_ref.py`: VŠE PROŠLO (`1T vs 12T max_abs_diff = 0.0`, `cos = 0.9999795` vs Quantized Ref, `8/8` greedy shoda, `cos = 0.9987612` vs Unquantized FP32 Ref).
+    - Baseline 2-socket NUMA test na `Qwen3-0.6B` NVDIMM: boot `194.66 ms`, `12/12` jader, `numa_maps` `N0=81920 N1=81920` (50/50), decode `16.26 tok/s`, prefill `22.12 tok/s`.
+13. **Úložiště na hostu, export `Qwen/Qwen3-30B-A3B` & nasazení Proxmox VE VM `252` (`asm-llm-30b-moe`):**
+    - Vytvořen 24 GiB thin LV `pve/aios-models` připojený do `/mnt/aios-models`; model `Qwen/Qwen3-30B-A3B` vyexportován ze všech 16 BF16 shardů / 18 867 tenzorů za `4977.43 s` do `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17 540 579 328` bajtů = `16 728.00 MiB`, zarovnáno na 2 MiB; `Q4_0` attn/128 expertů, `Q8_0` embed & oddělený `lm_head`, FP32 routery, FP16 KV-cache, `max_seq=8192`).
+    - Sestaveno tenké BIOS+UEFI ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=8192 think=0`).
+    - Vytvořena a spuštěna VM `252` (`asm-llm-30b-moe`, paralelně vedle nedotčené VM `250`): 12 fyzických jader (`2 sockety × 6 jader`, `--numa 1`), 8 GiB RAM (`4096M` na Node 0 + `4096M` na Node 1), NVDIMM `nv0` na fyzické adrese `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`).
+    - Přidán spouštěč `aios-30b.ps1` (volá `aios.ps1 --vmid 252`).
+14. **Živé ověření VM `252`, CLI testy & úklid:**
+    - Na VM `252` ověřeno: boot `308.15 ms`, `12/12` jader, `Arena: 770 MiB`, `numa_maps` přesné rozdělení 50/50 (`N0=2141184 N1=2141184`), **prefill `5.20–6.05 tok/s`, decode `4.93–5.20 tok/s`**, koherentní český výstup a čisté jednozáběrové `<tool_call>` `write_file` přes `aios-cli`.
+    - `pytest cli/tests`: `39 passed`.
+    - Dočasný build kontejner `CT 251` zastaven a odstraněn (`--purge`); VM `250` zůstala nedotčena (`running`).
