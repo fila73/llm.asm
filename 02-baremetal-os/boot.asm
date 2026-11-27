@@ -24,6 +24,7 @@ extern kernel_main
 extern serial_putc
 extern console_write_cstr
 extern write_hex64_raw
+extern g_smp_apic_base
 
 global _start
 global enable_avx_fpu
@@ -287,35 +288,106 @@ enable_avx_fpu:
     ret
 
 ; ----------------------------------------------------------------------------
-; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics
+; 256-entry 64-bit IDT (exceptions 0..31, remapped PIC 0x20..0x2F, wake 0x40,
+; spurious 0xFF) + legacy 8259 PIC remap & full IRQ mask
 ; ----------------------------------------------------------------------------
+idt_set_gate:
+    ; rdi = vector (0..255), rax = handler address; clobbers rdx, rax
+    shl     rdi, 4
+    lea     rdx, [rel idt64]
+    add     rdx, rdi
+    mov     [rdx + 0], ax               ; offset 15..0
+    mov     word [rdx + 2], 0x08        ; 64-bit code selector
+    mov     byte [rdx + 4], 0           ; IST = 0
+    mov     byte [rdx + 5], 0x8E        ; Present | DPL=0 | Interrupt Gate
+    shr     rax, 16
+    mov     [rdx + 6], ax               ; offset 31..16
+    shr     rax, 16
+    mov     [rdx + 8], eax              ; offset 63..32
+    mov     dword [rdx + 12], 0         ; reserved
+    ret
+
 idt_setup_and_load:
+    ; Zero all 256 * 16 = 4096 bytes of idt64
     lea     rdi, [rel idt64]
+    xor     eax, eax
+    mov     ecx, (256 * 16) / 4
+    rep     stosd
+
+    ; Fill CPU exception vectors 0..31
     lea     rsi, [rel isr_stub_table]
     xor     ecx, ecx
-.fill:
+.fill_exc:
     cmp     ecx, 32
-    jae     .load
-    mov     rax, [rsi + rcx*8]          ; handler address
-    mov     [rdi + 0], ax               ; offset 15..0
-    mov     word [rdi + 2], 0x08        ; 64-bit code selector
-    mov     byte [rdi + 4], 0           ; IST = 0
-    mov     byte [rdi + 5], 0x8E        ; Present | DPL=0 | Interrupt Gate
-    shr     rax, 16
-    mov     [rdi + 6], ax               ; offset 31..16
-    shr     rax, 16
-    mov     [rdi + 8], eax              ; offset 63..32
-    mov     dword [rdi + 12], 0         ; reserved
-    add     rdi, 16
+    jae     .fill_pic
+    mov     edi, ecx
+    mov     rax, [rsi + rcx*8]
+    call    idt_set_gate
     inc     ecx
-    jmp     .fill
-.load:
+    jmp     .fill_exc
+
+    ; Fill remapped legacy PIC vectors 0x20..0x2F with spurious noop (NO APIC EOI)
+.fill_pic:
+    mov     ecx, 0x20
+.fill_pic_lp:
+    cmp     ecx, 0x30
+    jae     .fill_apic
+    mov     edi, ecx
+    lea     rax, [rel isr_spurious_noop]
+    call    idt_set_gate
+    inc     ecx
+    jmp     .fill_pic_lp
+
+    ; Fill APIC spurious vector (0xFF, no EOI) and APIC timer/IPI wake vector (0x40)
+.fill_apic:
+    mov     edi, IRQ_SPURIOUS_VEC
+    lea     rax, [rel isr_spurious_noop]
+    call    idt_set_gate
+
+    mov     edi, IRQ_WAKE_VEC
+    lea     rax, [rel isr_apic_wake]
+    call    idt_set_gate
+
+    ; Remap 8259 PIC1 (0x20/0x21) -> 0x20..0x27, PIC2 (0xA0/0xA1) -> 0x28..0x2F, mask ALL IRQs
+    mov     al, 0x11                    ; ICW1: initialize + ICW4 required
+    out     0x20, al
+    out     0xA0, al
+    mov     al, 0x20                    ; ICW2: PIC1 vector base 0x20
+    out     0x21, al
+    mov     al, 0x28                    ; ICW2: PIC2 vector base 0x28
+    out     0xA1, al
+    mov     al, 0x04                    ; ICW3: PIC1 slave at IRQ2
+    out     0x21, al
+    mov     al, 0x02                    ; ICW3: PIC2 cascade identity 2
+    out     0xA1, al
+    mov     al, 0x01                    ; ICW4: 8086 mode
+    out     0x21, al
+    out     0xA1, al
+    mov     al, 0xFF                    ; Mask ALL legacy PIC IRQs (prevents stray IRQ on IF=1)
+    out     0x21, al
+    out     0xA1, al
+
     lidt    [rel idt64_ptr]
     ret
 
 idt_load:
     lidt    [rel idt64_ptr]
     ret
+
+; Spurious / masked-PIC noop handler (NO APIC EOI!)
+isr_spurious_noop:
+    iretq
+
+; Local APIC Timer / Wake IPI handler (vector 0x40)
+isr_apic_wake:
+    push    rax
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .no_eoi
+    mov     dword [rax + APIC_REG_EOI], 0
+.no_eoi:
+    pop     rax
+    iretq
 
 ; Common CPU exception reporter (prints vector + RIP + error code to COM1 & halts)
 isr_common:
@@ -411,7 +483,7 @@ gdt64_ptr:
 
 align 8
 idt64_ptr:
-    dw 32 * 16 - 1
+    dw 256 * 16 - 1
     dq idt64
 
 align 8
@@ -440,7 +512,7 @@ pdpt_table:     resb 4096
 pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
 
 alignb 16
-idt64:          resb 32 * 16
+idt64:          resb 256 * 16
 
 alignb 16
 bsp_stack:      resb BSP_STACK_SIZE

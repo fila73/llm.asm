@@ -44,6 +44,8 @@ extern mem_init
 extern smp_init
 extern acpi_find_nvdimm
 extern tp_shutdown
+extern tp_enter_idle
+extern tp_wake_all
 extern model_init
 extern transformer_forward
 extern tok_build_chat_prompt
@@ -97,7 +99,7 @@ kernel_main:
     ; Initialize default kernel options
     mov     byte [rel opt_prompt_buf], 0
     mov     dword [rel opt_has_prompt], 0
-    mov     qword [rel opt_max_tok], 128
+    mov     qword [rel opt_max_tok], 2048
     mov     qword [rel opt_ctx_len], 2048
     mov     qword [rel opt_req_threads], 0 ; 0 = all online SMP cores
     mov     dword [rel opt_think], 0
@@ -276,6 +278,7 @@ kernel_main:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
 
+    call    tp_enter_idle
     lea     rdi, [rel g_line_buf]
     mov     rsi, LINE_BUF_SIZE
     call    console_readline
@@ -422,11 +425,106 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .run_user_prompt
+    jz      .chk_temp
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+.chk_temp:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_temp]
+    call    str_prefix_cmd
+    test    rax, rax
+    jz      .chk_topp
+    cmp     byte [rax], 0
+    je      .print_sampling_mode
+    mov     rdi, rax
+    call    parse_f32
+    vxorps  xmm1, xmm1, xmm1
+    vmaxss  xmm0, xmm0, xmm1
+    vmovss  [rel opt_temp], xmm0
+    jmp     .print_sampling_mode
+
+.chk_topp:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_topp]
+    call    str_prefix_cmd
+    test    rax, rax
+    jz      .chk_seed
+    cmp     byte [rax], 0
+    je      .print_sampling_mode
+    mov     rdi, rax
+    call    parse_f32
+    vmaxss  xmm0, xmm0, [rel f_min_topp]
+    vminss  xmm0, xmm0, [rel f_one]
+    vmovss  [rel opt_topp], xmm0
+    jmp     .print_sampling_mode
+
+.chk_seed:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_seed]
+    call    str_prefix_cmd
+    test    rax, rax
+    jz      .run_user_prompt
+    cmp     byte [rax], 0
+    je      .print_sampling_mode
+    mov     rbx, rax
+    mov     rdi, rbx
+    lea     rsi, [rel str_random]
+    call    str_eq
+    test    eax, eax
+    jnz     .seed_rand
+    mov     rdi, rbx
+    lea     rsi, [rel str_rand]
+    call    str_eq
+    test    eax, eax
+    jnz     .seed_rand
+    mov     rdi, rbx
+    call    parse_u64
+    jmp     .seed_store
+.seed_rand:
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+.seed_store:
+    test    rax, rax
+    jnz     .seed_nz
+    mov     rax, 1
+.seed_nz:
+    mov     [rel opt_rng], rax
+
+.print_sampling_mode:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_mode_temp]
+    call    write_cstr
+    vcvtss2sd xmm0, xmm0, [rel opt_temp]
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_mode_topp]
+    call    write_cstr
+    vcvtss2sd xmm0, xmm0, [rel opt_topp]
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_mode_seed]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_rng]
+    call    write_u64
+    vmovss  xmm0, [rel opt_temp]
+    vxorps  xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    lea     rsi, [rel msg_mode_greedy]
+    jbe     .print_mode_tail
+    lea     rsi, [rel msg_mode_sample]
+.print_mode_tail:
+    mov     edi, 1
     call    write_cstr
     jmp     .repl_loop
 
@@ -486,6 +584,9 @@ run_inference:
     sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
 
     mov     [rel cur_show_ttft], esi
+    mov     rbx, rdi
+    call    tp_wake_all
+    mov     rdi, rbx
     lea     rbp, [rel g_ctx]
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
@@ -851,6 +952,45 @@ write_tok_csv:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; const char *str_prefix_cmd(const char *line in rdi, const char *cmd in rsi) -> rax
+; Matches line against cmd at a command-word boundary:
+;   - Returns pointer to trimmed argument (or NUL byte if no argument) on match.
+;   - Returns 0 (NULL) on mismatch or non-whitespace trailing characters.
+; ----------------------------------------------------------------------------
+str_prefix_cmd:
+.lp:
+    movzx   edx, byte [rsi]
+    test    dl, dl
+    jz      .cmd_end
+    movzx   eax, byte [rdi]
+    cmp     al, dl
+    jne     .no_match
+    inc     rdi
+    inc     rsi
+    jmp     .lp
+.cmd_end:
+    mov     al, [rdi]
+    test    al, al
+    jz      .ret_ptr
+    cmp     al, ' '
+    je      .skip_ws
+    cmp     al, 9
+    je      .skip_ws
+.no_match:
+    xor     eax, eax
+    ret
+.skip_ws:
+    inc     rdi
+    mov     al, [rdi]
+    cmp     al, ' '
+    je      .skip_ws
+    cmp     al, 9
+    je      .skip_ws
+.ret_ptr:
+    mov     rax, rdi
     ret
 
 ; ============================================================================
@@ -1401,6 +1541,8 @@ section .rodata
 align 8
 d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
+f_min_topp:     dd 0x3C23D70A             ; 0.01f
+f_one:          dd 0x3F800000             ; 1.0f
 
 ban_line:       db "==============================================================================", 10, 0
 ban_title:      db "  asm-llm OS v2.0 | Bare-Metal LLM Inference in 100% Pure x86-64 Assembly", 10, 0
@@ -1430,12 +1572,18 @@ src_cmdline:    db "cmdline model_addr", 0
 src_nvdimm:     db "ACPI NFIT NVDIMM", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10
+                db "  Sampling: /temp [float], /topp [float], /seed [u64|random]", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
+msg_mode_temp:  db "[mode] temp=", 0
+msg_mode_topp:  db " topp=", 0
+msg_mode_seed:  db " seed=", 0
+msg_mode_greedy: db " (greedy)", 10, 0
+msg_mode_sample: db " (sampling)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
 
 msg_nl:         db 10, 0
@@ -1468,6 +1616,11 @@ cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
 cmd_help:       db "/help", 0
+cmd_temp:       db "/temp", 0
+cmd_topp:       db "/topp", 0
+cmd_seed:       db "/seed", 0
+str_random:     db "random", 0
+str_rand:       db "rand", 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0

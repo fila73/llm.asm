@@ -35,6 +35,7 @@ global g_tsc_hz
 global g_tsc_mhz
 
 extern g_boot_tsc
+extern bsp_idle_wait
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -505,7 +506,7 @@ console_readline:
     call    ps2_try_getc
     cmp     eax, -1
     jne     .got_char
-    pause
+    call    bsp_idle_wait
     jmp     .poll
 
 .got_char:
