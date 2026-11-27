@@ -38,6 +38,6 @@ Status: **Completed**
    - Deployed VM `252` (`asm-llm-30b-moe`, alongside untouched running VM `250`): 12 physical cores (`2 sockets × 6 cores`, `--numa 1`), 8 GiB RAM (`4096M` bound to Node 0 + `4096M` bound to Node 1), NVDIMM `nv0` at physical `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`).
    - Added `aios-30b.ps1` launcher (`aios.ps1 --vmid 252`) and scaled `aios-cli` workflow auto-clear threshold to `0.55 * ctx_max`.
 6. [x] **Live Verification & Cleanup:**
-   - Verified VM `252`: boot `2122.01 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), prefill `5.19–6.05 tok/s`, decode `4.93–5.20 tok/s`, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
-   - Verified `pytest cli/tests`: `40 passed`.
-   - Stopped and destroyed temporary `CT 251` (`--purge`); VM `250` undisturbed (`running`).
+   - Verified VM `252`: boot `2073.91 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), prefill `5.19–6.05 tok/s`, decode `4.93–5.28 tok/s`, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
+   - Verified `pytest cli/tests`: `41 passed`.
+   - Added `hlt` + APIC Timer/Wake IPI idle sleep (`4db95df`), rebuilt & deployed both ISOs (`/var/lib/vz/template/iso/asm-llm-30b-os.iso`, `asm-llm-os.iso`) via temporary `CT 251` (`--purge`), verified VM `252` idle CPU **`3.67%` total (`0.31%` per vCPU)** pre- and post-inference; VM `250` stopped as requested.

@@ -48,8 +48,9 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
 - **Live Proxmox VE VM `252` (`asm-llm-30b-moe`, `Qwen/Qwen3-30B-A3B` MoE `Q4_0`, running alongside untouched VM `250`):**
   - Host storage: 24 GiB thin LV `pve/aios-models` mounted at `/mnt/aios-models/qwen3-30b-a3b-q4_0.asmbin` (`17,540,579,328` bytes = `16,728.00 MiB`, 2 MiB-aligned; exported across all 16 BF16 shards / 18,867 tensors in `4977.43 s`: `Q4_0` attention & 128 experts, `Q8_0` embed & untied `lm_head`, FP32 routers, FP16 KV-cache, `max_seq=40960`).
   - VM topology: 12 physical cores (`2 sockets × 6 cores`, `--numa 1`), 8 GiB RAM (`4096M` bound to Node 0 + `4096M` bound to Node 1), NVDIMM `nv0` at physical `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`), thin ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=40960 think=0`).
-  - Measured on VM `252`: boot `2122.01 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.20 tok/s`**, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
-- **CLI unit tests (`pytest cli/tests`):** `39 passed`.
+  - Measured on VM `252`: boot `2073.91 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.28 tok/s`**, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
+  - Low-power `hlt` + APIC Timer (`2 ms`) / Broadcast Wake IPI (`0x40`) idle sleep (`4db95df`, deployed to both `asm-llm-30b-os.iso` and `asm-llm-os.iso`): drops VM `252` idle CPU from `~1188%` (`100%` per vCPU) to **`3.67%` total (`0.31%` per vCPU)** pre- and post-inference with lock-free spin preserved during generation (`5.28 tok/s` decode).
+- **CLI unit tests (`pytest cli/tests`):** `41 passed`.
 
 ## How to Use VMs `250` & `252`
 - **Dedicated Rich CLI (`Obel Mono` + Multiline + Live Markdown + Emoji):**

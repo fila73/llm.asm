@@ -60,5 +60,10 @@
     - Přidán spouštěč `aios-30b.ps1` (volá `aios.ps1 --vmid 252`) a práh auto-clear v `cli/aios_cli/app.py` upraven na `0.55 * ctx_max`.
 14. **Živé ověření VM `252`, CLI testy & úklid:**
     - Na VM `252` ověřeno: boot `2122.01 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` při `ctx=8192` / `Arena: 770 MiB`), `12/12` jader, `numa_maps` přesné rozdělení 50/50 (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.20 tok/s`**, koherentní český výstup a čisté jednozáběrové `<tool_call>` `write_file` přes `aios-cli`.
-    - `pytest cli/tests`: `40 passed`.
-    - Dočasný build kontejner `CT 251` zastaven a odstraněn (`--purge`); VM `250` zůstala nedotčena (`running`).
+    - `pytest cli/tests`: `41 passed`.
+    - Dočasný build kontejner `CT 251` zastaven a odstraněn (`--purge`).
+15. **Úsporný `hlt` + APIC Timer/Wake IPI idle režim (`4db95df`) & CLI model banner (`3183cc0`)**:
+    - V `boot.asm`, `os_constants.inc`, `smp.asm`, `drivers.asm` a `kernel.asm` rozšířena 64bitová IDT na 256 vektorů, přemapován a zamaskován 8259 PIC, zkalibrován Local APIC timer (`2 ms` one-shot) a přidán Broadcast Wake IPI (`0x40`) pro spící AP jádra v `hlt`.
+    - Sestaveny a nasazeny aktualizované BIOS+UEFI ISO obrazy `asm-llm-30b-os.iso` (`20 MiB`) a `asm-llm-os.iso` (`634 MiB`) přes dočasný `CT 251` (`--purge`).
+    - Na VM `252` (`ctx=40960`, `Boot: 2073.91 ms`) naměřeno snížení idle CPU z `~1188 %` na **`3.67 %` celkem (`0.31 %` na vCPU)** před i po inferenci, přitom živé generování zůstalo na plném výkonu (**`5.78 tok/s` prefill, `5.28 tok/s` decode**).
+    - V `cli/aios_cli/app.py` doplněno zobrazení modelu podle VMID (`VM 252` = `Qwen3-30B-A3B MoE Q4_0`, `ctx 0/40960`).
