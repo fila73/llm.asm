@@ -71,3 +71,7 @@
     - V `llm.asm/02-baremetal-os/kernel.asm` zvýšena výchozí hodnota `opt_max_tok` ze `128` na `2048` a nasazena do `asm-llm-30b-os.iso` (`ctx=40960 max_tokens=2048 think=0`).
     - V `cli/aios_cli/markdown_view.py` rozšířen regex `_CODE_BLOCK_RE` (`(?:```|\Z)`), aby `/copy code` extrahovalo i případně oříznutý code blok; doplněn unit test v `cli/tests/test_cli.py` (`41 passed`).
     - Živě ověřeno na VM `252`: kompletní Python skript pro Mandelbrotovu množinu (`547` decode tokenů při `5.27 tok/s`, `ctx=0/40960` po vyčištění).
+17. **Bezblikový append-only streaming, `/render` a indexované `/copy code [n]` v `aios-cli`:**
+    - V `cli/aios_cli/markdown_view.py` přidán `AppendOnlyStreamRenderer` se stavovým automatem (`prose` / `think` / `code`), jednořádkovým indikátorem čekání (`\r\x1b[2K`), držením neúplných `<think>`/`</think>`/```` ``` ````/`:shortcode:` prefixů, oddělovači code bloků a zachováním dosavadního `render_turn_group`.
+    - V `cli/aios_cli/app.py` nahrazeno `rich.live.Live` za `AppendOnlyStreamRenderer`, přidán příkaz `/render` (`last_think` + `last_answer`) a rozšířeno `/copy [code [n]]` (`n=0` poslední blok, `n=1` předposlední…).
+    - Přidány unit testy do `cli/tests/test_cli.py` (`44 passed` v `pytest cli/tests`).

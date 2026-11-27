@@ -19,13 +19,18 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from rich.console import Console
-from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from .emoji_utils import EMOJI_MAP, expand_shortcodes, search_emojis
-from .markdown_view import extract_code_blocks, render_turn_group, split_think_and_answer
+from .markdown_view import (
+    AppendOnlyStreamRenderer,
+    extract_code_blocks,
+    format_stats_footer,
+    render_turn_group,
+    split_think_and_answer,
+)
 from .tools import (
     TOOL_SPECS,
     ToolCall,
@@ -51,7 +56,8 @@ from .workflow import (
 )
 
 LOCAL_COMMANDS: dict[str, str] = {
-    "/copy": "Zkopíruje poslední odpověď (nebo '/copy code' pro blok kódu)",
+    "/copy": "Zkopíruje poslední odpověď nebo n-tý code blok od konce (/copy [code [n]])",
+    "/render": "Vykreslí celou poslední odpověď v plném Rich Markdownu",
     "/save": "Uloží celou konverzaci jako Markdown (/save [soubor.md])",
     "/export": "Uloží JSON přepis konverzace (/export [soubor.json])",
     "/file": "Načte lokální soubor jako prompt (/file <cesta>)",
@@ -262,6 +268,7 @@ class AiosReplApp:
         self.ctx_max = default_ctx_max
         self.vm_status_str = "unknown"
         self.last_prompt: str | None = None
+        self.last_think: str = ""
         self.last_answer: str = ""
         self.last_stats: TurnStats | None = None
         self.last_latency_s: float | None = None
@@ -355,38 +362,17 @@ class AiosReplApp:
         return target
 
     def _stream_turn(self, line: str, history_prompt: str) -> tuple[TurnResult, str, str]:
-        """Stream one serial line inside Rich Live and update turn metrics/history."""
-        initial_group = render_turn_group("", "", False, self.raw_mode, None)
-        with Live(
-            initial_group,
-            console=self.console,
-            refresh_per_second=12,
-            transient=False,
-        ) as live:
+        """Stream one serial line append-only without flicker and update turn metrics/history."""
+        renderer = AppendOnlyStreamRenderer(self.console, raw_mode=self.raw_mode)
+        result = self.transport.send_line(line, on_chunk=renderer.feed)
+        renderer.finish(result.answer)
 
-            def _on_chunk(clean_so_far: str) -> None:
-                display_text = expand_shortcodes(clean_so_far)
-                think_txt, ans_txt, is_thinking = split_think_and_answer(display_text)
-                live.update(
-                    render_turn_group(
-                        think_txt, ans_txt, is_thinking, self.raw_mode, None
-                    )
-                )
-
-            result = self.transport.send_line(line, on_chunk=_on_chunk)
-            final_display = expand_shortcodes(result.answer)
-            think_txt, ans_txt, is_thinking = split_think_and_answer(final_display)
-            live.update(
-                render_turn_group(
-                    think_txt,
-                    ans_txt,
-                    is_thinking,
-                    self.raw_mode,
-                    result.stats,
-                    result.elapsed_s,
-                )
-            )
+        if result.stats is not None:
+            self.console.print(format_stats_footer(result.stats, result.elapsed_s))
         self.console.print()
+
+        final_display = expand_shortcodes(result.answer)
+        think_txt, ans_txt, _ = split_think_and_answer(final_display)
 
         if result.stats is not None:
             self.ctx_used = result.stats.ctx_used
@@ -394,6 +380,7 @@ class AiosReplApp:
                 self.ctx_max = result.stats.ctx_max
             self.last_stats = result.stats
         self.last_latency_s = result.elapsed_s
+        self.last_think = think_txt
         self.last_answer = ans_txt or final_display
 
         if "[chat] context full, resetting KV-cache" in result.raw_text:
@@ -608,7 +595,7 @@ class AiosReplApp:
         return parse_llm_sanity_verdict(sanity_res.answer)
 
     def send_and_render(self, prompt: str, confirm_tool_fn=None) -> TurnResult | None:
-        """Prepare prompt, stream response with Rich Live, run tool/workflow loop, and record state."""
+        """Prepare prompt, stream response append-only, run tool/workflow loop, and record state."""
         expanded = expand_shortcodes(prompt)
         stripped = expanded.strip()
         if not stripped:
@@ -812,22 +799,61 @@ class AiosReplApp:
                     self.console.print(f"[cyan]{idx:2d}.[/cyan] {preview}")
             return True
 
+        if cmd == "/render":
+            if not self.last_answer and not self.last_think:
+                self.console.print("[yellow]Zatím není žádná odpověď k vykreslení.[/yellow]")
+                return True
+            self.console.print(
+                render_turn_group(
+                    self.last_think,
+                    self.last_answer,
+                    False,
+                    False,
+                    self.last_stats,
+                    self.last_latency_s,
+                )
+            )
+            return True
+
         if cmd == "/copy":
             if not self.last_answer:
                 self.console.print("[yellow]Zatím není žádná odpověď ke zkopírování.[/yellow]")
                 return True
-            if arg.lower() == "code":
+            copy_parts = arg.split()
+            if copy_parts and copy_parts[0].lower() == "code":
+                if len(copy_parts) == 1:
+                    n = 0
+                elif len(copy_parts) == 2 and copy_parts[1].isdigit():
+                    n = int(copy_parts[1])
+                else:
+                    self.console.print(
+                        "[yellow]Použití: /copy [code [n]] (n=0 poslední blok, n=1 předposlední...)[/yellow]"
+                    )
+                    return True
                 blocks = extract_code_blocks(self.last_answer)
                 if not blocks:
                     self.console.print("[yellow]V poslední odpovědi není žádný code blok.[/yellow]")
                     return True
-                payload = blocks[-1][1]
-                label = f"Poslední code blok ({blocks[-1][0] or 'text'})"
+                if n >= len(blocks):
+                    self.console.print(
+                        f"[yellow]Code blok #{n} od konce neexistuje (dostupné: 0..{len(blocks) - 1}, celkem {len(blocks)}).[/yellow]"
+                    )
+                    return True
+                lang, payload = blocks[len(blocks) - 1 - n]
+                success_msg = (
+                    f"[green]Code blok #{n} od konce ({lang or 'text'}, z {len(blocks)}) "
+                    f"zkopírován do schránky ({len(payload)} znaků).[/green]"
+                )
+            elif copy_parts:
+                self.console.print(
+                    "[yellow]Použití: /copy [code [n]] (n=0 poslední blok, n=1 předposlední...)[/yellow]"
+                )
+                return True
             else:
                 payload = self.last_answer
-                label = "Poslední odpověď"
+                success_msg = f"[green]Poslední odpověď zkopírována do schránky ({len(payload)} znaků).[/green]"
             if copy_to_clipboard(payload):
-                self.console.print(f"[green]{label} zkopírován(a) do schránky ({len(payload)} znaků).[/green]")
+                self.console.print(success_msg)
             else:
                 self.console.print("[red]Nepodařilo se zapsat do schránky.[/red]")
             return True

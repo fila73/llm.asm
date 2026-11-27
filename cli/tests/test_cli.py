@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from io import StringIO
 from pathlib import Path
@@ -21,6 +22,7 @@ from rich.console import Console
 from aios_cli.app import AiosReplApp, SlashAndEmojiCompleter, build_key_bindings
 from aios_cli.emoji_utils import EMOJI_MAP, expand_shortcodes, search_emojis
 from aios_cli.markdown_view import (
+    AppendOnlyStreamRenderer,
     extract_code_blocks,
     render_turn_group,
     split_think_and_answer,
@@ -271,3 +273,135 @@ def test_vm_defaults_banner_and_initial_ctx(tmp_path: Path) -> None:
     assert app250.ctx_max == 2048
     assert "Qwen3-0.6B Q8_0" in buf250.getvalue()
     assert "ctx 0/2048" in app250._bottom_toolbar("").value
+
+
+def test_append_only_stream_renderer_think_code_and_chunks() -> None:
+    full_text = (
+        "<think>step 1\nstep 2</think>\n"
+        "Ahoj :rocket:!\n"
+        "```python\n"
+        "print(':rocket:')\n"
+        "```\n"
+        "Hotovo :check:"
+    )
+    chunks = [
+        "",
+        "<t",
+        "<thi",
+        "<think>step 1\nstep ",
+        "<think>step 1\nstep 2</thi",
+        "<think>step 1\nstep 2</think>\nAhoj :roc",
+        "<think>step 1\nstep 2</think>\nAhoj :rocket:!\n``",
+        "<think>step 1\nstep 2</think>\nAhoj :rocket:!\n```py",
+        "<think>step 1\nstep 2</think>\nAhoj :rocket:!\n```python\nprint(':roc",
+        "<think>step 1\nstep 2</think>\nAhoj :rocket:!\n```python\nprint(':rocket:')\n``",
+        "<think>step 1\nstep 2</think>\nAhoj :rocket:!\n```python\nprint(':rocket:')\n```\nHotovo :che",
+        full_text,
+    ]
+
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=True, no_color=True, width=120)
+    renderer = AppendOnlyStreamRenderer(console, raw_mode=False)
+    for chunk in chunks:
+        renderer.feed(chunk)
+    renderer.finish(full_text)
+
+    out = buf.getvalue()
+    assert "⏳ Čekám na první token..." in out
+    assert "\r\x1b[2K" in out
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    assert "💭 Thinking:" in plain
+    assert "step 1\nstep 2" in plain
+    assert "Ahoj 🚀!" in plain
+    assert "─── python ───" in plain
+    assert "print(':rocket:')" in plain
+    assert "──────────────" in plain
+    assert "Hotovo ✅" in plain
+    assert plain.endswith("\n")
+    assert "<think>" not in plain
+    assert "</think>" not in plain
+
+    # Raw mode emits text verbatim without shortcode expansion or dividers.
+    raw_buf = StringIO()
+    raw_console = Console(file=raw_buf, force_terminal=False, no_color=True, width=120)
+    raw_renderer = AppendOnlyStreamRenderer(raw_console, raw_mode=True)
+    raw_renderer.feed("<think>x</think> :rocket:")
+    raw_renderer.finish("<think>x</think> :rocket:")
+    assert raw_buf.getvalue() == "<think>x</think> :rocket:\n"
+
+
+def test_render_command_prints_full_markdown(tmp_path: Path) -> None:
+    transport = MockTransport()
+    transport.canned_responses.append("<think>reasoning steps</think>\n**Bold answer** :rocket:")
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=transport,
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=120)
+
+    assert app.handle_input("/render") is True
+    assert "Zatím není žádná odpověď k vykreslení." in out_buf.getvalue()
+
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    assert app.run_once("test prompt") == 0
+    streamed = out_buf.getvalue()
+    assert "💭 Thinking:" in streamed
+    assert "**Bold answer** 🚀" in streamed
+
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    assert app.handle_input("/render") is True
+    rendered = out_buf.getvalue()
+    assert "Thinking" in rendered
+    assert "reasoning steps" in rendered
+    assert "Bold answer 🚀" in rendered
+    assert "**Bold answer**" not in rendered
+    assert "ctx " in rendered
+
+
+def test_copy_code_indexed_from_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    copied: list[str] = []
+    monkeypatch.setattr("aios_cli.app.copy_to_clipboard", lambda text: copied.append(text) or True)
+
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=MockTransport(),
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=120)
+    app.last_answer = (
+        "First:\n```python\nprint(1)\n```\n"
+        "Second:\n```bash\necho two\n```\n"
+        "Third:\n```json\n{\"ok\": true}\n```\n"
+    )
+
+    assert app.handle_input("/copy code") is True
+    assert copied[-1] == '{"ok": true}'
+
+    assert app.handle_input("/copy code 0") is True
+    assert copied[-1] == '{"ok": true}'
+
+    assert app.handle_input("/copy code 1") is True
+    assert copied[-1] == "echo two"
+
+    assert app.handle_input("/copy code 2") is True
+    assert copied[-1] == "print(1)"
+
+    count_before = len(copied)
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    assert app.handle_input("/copy code 5") is True
+    assert len(copied) == count_before
+    assert "neexistuje" in out_buf.getvalue()
+
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    assert app.handle_input("/copy code abc") is True
+    assert len(copied) == count_before
+    assert "Použití:" in out_buf.getvalue()
