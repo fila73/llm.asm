@@ -50,7 +50,7 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
   - Topologie VM: 12 fyzických jader (`2 sockety × 6 jader`, `--numa 1`), 8 GiB RAM (`4096M` na Node 0 + `4096M` na Node 1), NVDIMM `nv0` na fyzické adrese `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`), tenké ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=40960 think=0`).
   - Naměřeno na VM `252`: boot `2073.91 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` při `ctx=8192` / `Arena: 770 MiB`), `12/12` jader, `numa_maps` přesné rozdělení 50/50 (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.28 tok/s`**, koherentní český výstup a čisté jednozáběrové spuštění `<tool_call>` `write_file` přes `aios-cli`.
   - Úsporný `hlt` + APIC Timer (`2 ms`) / Broadcast Wake IPI (`0x40`) režim v idle (`4db95df`, nasazeno do obou ISO `asm-llm-30b-os.iso` i `asm-llm-os.iso`): snižuje idle CPU VM `252` z `~1188 %` (`100 %` na vCPU) na **`3.67 %` celkem (`0.31 %` na vCPU)** před i po inferenci při zachování lock-free spinu během výpočtu (`5.28 tok/s` decode).
-- **Unit testy CLI (`pytest cli/tests`):** `44 passed`.
+- **Unit testy CLI (`pytest cli/tests`):** `45 passed`.
 
 ## Jak se připojit k VM `250` a `252`
 - **Dedikovaný Rich CLI klient (`Obel Mono` + víceřádkový editor + bezblikový streaming + Emoji):**

@@ -405,3 +405,34 @@ def test_copy_code_indexed_from_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert app.handle_input("/copy code abc") is True
     assert len(copied) == count_before
     assert "Použití:" in out_buf.getvalue()
+
+
+def test_streaming_clean_serial_holds_partial_echo_and_telemetry() -> None:
+    from aios_cli.transport import clean_serial_output
+
+    sent = "Napiš krátké haiku"
+    raw_frames = [
+        "Napiš krá",
+        "Napiš krátké haiku\r\n",
+        "Napiš krátké haiku\r\nPodzimní dešť\r\n",
+        "Napiš krátké haiku\r\nPodzimní dešť\r\nlistí padá.\r\n[asm-llm-os] p",
+        "Napiš krátké haiku\r\nPodzimní dešť\r\nlistí padá.\r\n[asm-llm-os] prefill: 10 tok in 100.0 ms (100.00 tok/s)\r\n[asm-llm-os] decod",
+        "Napiš krátké haiku\r\nPodzimní dešť\r\nlistí padá.\r\n[asm-llm-os] prefill: 10 tok in 100.0 ms (100.00 tok/s)\r\n[asm-llm-os] decode : 12 tok in 200.0 ms (60.00 tok/s, cores=12) ctx=22/40960\r\nasm-l",
+        "Napiš krátké haiku\r\nPodzimní dešť\r\nlistí padá.\r\n[asm-llm-os] prefill: 10 tok in 100.0 ms (100.00 tok/s)\r\n[asm-llm-os] decode : 12 tok in 200.0 ms (60.00 tok/s, cores=12) ctx=22/40960\r\nasm-llm> ",
+    ]
+
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, no_color=True, width=120)
+    renderer = AppendOnlyStreamRenderer(console, raw_mode=False)
+    for raw in raw_frames:
+        clean_so_far, _ = clean_serial_output(raw, sent, streaming=True)
+        assert "Napiš" not in clean_so_far
+        assert "[asm-llm-os]" not in clean_so_far
+        assert "asm-llm>" not in clean_so_far
+        renderer.feed(clean_so_far)
+
+    final_ans, stats = clean_serial_output(raw_frames[-1], sent, streaming=False)
+    renderer.finish(final_ans)
+    assert stats is not None
+    assert stats.ctx_max == 40960
+    assert buf.getvalue() == "Podzimní dešť\nlistí padá.\n"

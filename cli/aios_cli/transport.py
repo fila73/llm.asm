@@ -111,14 +111,44 @@ def prepare_serial_line(prompt: str, max_bytes: int = 1023) -> tuple[str, bool, 
     return "", was_multiline, True
 
 
-def clean_serial_output(raw_text: str, sent_line: str) -> tuple[str, TurnStats | None]:
+_TELEMETRY_PREFIX = "[asm-llm-os]"
+
+
+def _is_partial_line_marker(tail: str) -> bool:
+    """Return True if an unterminated trailing segment could be telemetry or prompt."""
+    if not tail:
+        return False
+    stripped = tail.lstrip()
+    if not stripped:
+        return False
+    return (
+        _TELEMETRY_PREFIX.startswith(stripped)
+        or stripped.startswith(_TELEMETRY_PREFIX)
+        or _PROMPT_MARKER.startswith(stripped)
+        or stripped.startswith(_PROMPT_MARKER)
+    )
+
+
+def clean_serial_output(
+    raw_text: str, sent_line: str, streaming: bool = False
+) -> tuple[str, TurnStats | None]:
     """Extract clean answer text and telemetry stats from raw serial output."""
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
 
-    if sent_line and text.startswith(sent_line):
-        text = text[len(sent_line) :]
-        if text.startswith("\n"):
-            text = text[1:]
+    if sent_line:
+        if text.startswith(sent_line):
+            text = text[len(sent_line) :]
+            if text.startswith("\n"):
+                text = text[1:]
+        elif streaming and sent_line.startswith(text):
+            return "", None
+
+    if streaming and "\n" in text:
+        head, tail = text.rsplit("\n", 1)
+        if _is_partial_line_marker(tail):
+            text = head
+    elif streaming and _is_partial_line_marker(text):
+        return "", None
 
     if text.endswith(_PROMPT_MARKER):
         text = text[: -len(_PROMPT_MARKER)]
@@ -134,7 +164,11 @@ def clean_serial_output(raw_text: str, sent_line: str) -> tuple[str, TurnStats |
             continue
         kept_lines.append(line)
 
-    answer = "\n".join(kept_lines).strip("\n")
+    if streaming:
+        # Hold trailing newlines so a trailing `\n` before `[asm-llm-os]` isn't flushed early
+        answer = "\n".join(kept_lines).strip("\n")
+    else:
+        answer = "\n".join(kept_lines).strip("\n")
     return answer, stats
 
 
@@ -263,7 +297,9 @@ class BareMetalSerialTransport:
                 raw_parts.append(text_piece)
                 if on_chunk is not None:
                     current_raw = "".join(raw_parts)
-                    clean_so_far, _ = clean_serial_output(current_raw, line)
+                    clean_so_far, _ = clean_serial_output(
+                        current_raw, line, streaming=True
+                    )
                     if clean_so_far != last_streamed:
                         last_streamed = clean_so_far
                         on_chunk(clean_so_far)

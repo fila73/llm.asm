@@ -157,7 +157,7 @@ class AppendOnlyStreamRenderer:
     def __init__(self, console: Console, raw_mode: bool = False) -> None:
         self._console = console
         self._raw_mode = raw_mode
-        self._seen_len = 0
+        self._emitted_source = ""
         self._buf = ""
         self._state = "prose"
         self._in_think = False
@@ -354,12 +354,13 @@ class AppendOnlyStreamRenderer:
                 break
 
     def feed(self, clean_so_far: str) -> None:
-        """Feed cumulative clean text received from the serial stream."""
-        if len(clean_so_far) < self._seen_len:
-            self._reset()
-
+        """Feed cumulative clean text received from the serial stream (never re-emits)."""
         if not clean_so_far:
-            if not self._waiting_shown and self._seen_len == 0 and self._console.is_terminal:
+            if (
+                not self._waiting_shown
+                and not self._emitted_source
+                and self._console.is_terminal
+            ):
                 self._console.print(
                     Text("⏳ Čekám na první token...", style="dim italic"),
                     end="",
@@ -371,10 +372,23 @@ class AppendOnlyStreamRenderer:
                 self._waiting_shown = True
             return
 
-        delta = clean_so_far[self._seen_len :]
+        if clean_so_far.startswith(self._emitted_source):
+            delta = clean_so_far[len(self._emitted_source) :]
+            self._emitted_source = clean_so_far
+        elif self._emitted_source.startswith(clean_so_far):
+            # Ignore minor trailing trims once already streamed; never duplicate output.
+            return
+        else:
+            # Find longest common prefix so we only append truly new trailing chars.
+            common = 0
+            limit = min(len(self._emitted_source), len(clean_so_far))
+            while common < limit and self._emitted_source[common] == clean_so_far[common]:
+                common += 1
+            delta = clean_so_far[common:]
+            self._emitted_source = clean_so_far
+
         if not delta:
             return
-        self._seen_len = len(clean_so_far)
 
         if self._raw_mode:
             self._emit(delta, style=None)
@@ -385,10 +399,7 @@ class AppendOnlyStreamRenderer:
 
     def finish(self, final_text: str) -> None:
         """Flush any buffered suffixes/blocks and end cleanly on a newline."""
-        if len(final_text) > self._seen_len:
-            self.feed(final_text)
-        elif len(final_text) < self._seen_len and final_text:
-            self._reset()
+        if final_text and len(final_text) >= len(self._emitted_source):
             self.feed(final_text)
 
         self._clear_waiting()
