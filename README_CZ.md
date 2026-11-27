@@ -58,7 +58,7 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
     ```powershell
     .\aios-30b.ps1
     ```
-    *(Volá `.\aios.ps1 --vmid 252`.)*
+    *(Volá `.\aios.ps1 --vmid 252`. Při prvním spuštění na novém PC `aios.ps1` automaticky vytvoří `cli\.venv` přes Python 3.11+, nainstaluje `aios-cli` a při chybějícím fontu stáhne i `Obel Mono` + nastaví profil `AIOS CLI` ve Windows Terminálu — předem stačí jen Python 3.11+ a SSH klíč bez hesla na `root@10.0.1.63`.)*
   - Spuštění VM `250` (`Qwen3-0.6B`) ve Windows Terminálu s profilem **AIOS CLI** (font **Obel Mono**):
     ```powershell
     .\aios-wt.ps1

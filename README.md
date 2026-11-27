@@ -58,7 +58,7 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
     ```powershell
     .\aios-30b.ps1
     ```
-    *(Calls `.\aios.ps1 --vmid 252`.)*
+    *(Calls `.\aios.ps1 --vmid 252`. On first run on a new PC, `aios.ps1` automatically creates `cli\.venv` using Python 3.11+, installs `aios-cli`, and installs the `Obel Mono` font + Windows Terminal `AIOS CLI` profile if missing — only passwordless SSH to `root@10.0.1.63` is needed beforehand.)*
   - Launch VM `250` (`Qwen3-0.6B`) in Windows Terminal with the **Obel Mono** profile (`AIOS CLI`):
     ```powershell
     .\aios-wt.ps1

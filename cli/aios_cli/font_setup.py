@@ -17,12 +17,28 @@ import zipfile
 OBEL_MONO_URL = "https://typographic.systems/download/ObelMono-1.004-ttf.zip"
 WT_PROFILE_GUID = "{a105c110-0be1-4f0a-b007-000000000250}"
 WT_PROFILE_NAME = "AIOS CLI"
-WT_COMMANDLINE = (
-    r"pwsh.exe -NoLogo -ExecutionPolicy Bypass "
-    r"-File c:\Users\filip\AntigravityProjects\AIOS\aios.ps1"
-)
-WT_STARTING_DIRECTORY = r"c:\Users\filip\AntigravityProjects\AIOS"
 WT_FONT_SIZE = 11
+
+
+def _default_repo_root() -> Path:
+    """Resolve the repository root containing `aios.ps1` dynamically."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _preferred_powershell() -> str:
+    """Return `pwsh.exe` if installed, otherwise `powershell.exe`."""
+    if shutil.which("pwsh") or shutil.which("pwsh.exe"):
+        return "pwsh.exe"
+    return "powershell.exe"
+
+
+def _build_wt_commandline(repo_root: Path) -> str:
+    """Build the Windows Terminal profile commandline for `aios.ps1`."""
+    launcher = repo_root / "aios.ps1"
+    return (
+        f'{_preferred_powershell()} -NoLogo -ExecutionPolicy Bypass '
+        f'-File "{launcher}"'
+    )
 
 FONT_REGISTRY_SUBKEY = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts"
 HWND_BROADCAST = 0xFFFF
@@ -197,8 +213,10 @@ def _broadcast_font_change() -> None:
 def _update_windows_terminal_profile(
     family_name: str,
     settings_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Create a one-time backup of Windows Terminal settings and upsert AIOS CLI profile."""
+    resolved_root = (repo_root or _default_repo_root()).resolve()
     target = settings_path or _wt_settings_path()
     if not target.exists():
         return {
@@ -229,8 +247,8 @@ def _update_windows_terminal_profile(
     desired_profile: dict[str, Any] = {
         "guid": WT_PROFILE_GUID,
         "name": WT_PROFILE_NAME,
-        "commandline": WT_COMMANDLINE,
-        "startingDirectory": WT_STARTING_DIRECTORY,
+        "commandline": _build_wt_commandline(resolved_root),
+        "startingDirectory": str(resolved_root),
         "font": {
             "face": family_name,
             "size": WT_FONT_SIZE,
@@ -286,8 +304,10 @@ def _select_family_name(parsed_fonts: list[dict[str, str]]) -> str:
 def install_obel_mono(
     url: str = OBEL_MONO_URL,
     timeout: int = 30,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Download Obel Mono TTFs, inspect font metadata, install/register, and configure WT."""
+    resolved_root = (repo_root or _default_repo_root()).resolve()
     fonts_dir = _windows_fonts_dir()
     fonts_dir.mkdir(parents=True, exist_ok=True)
 
@@ -352,7 +372,7 @@ def install_obel_mono(
             _broadcast_font_change()
 
     detected_family = _select_family_name(parsed_fonts)
-    wt_result = _update_windows_terminal_profile(detected_family)
+    wt_result = _update_windows_terminal_profile(detected_family, repo_root=resolved_root)
 
     return {
         "url": url,
