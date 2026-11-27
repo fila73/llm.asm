@@ -448,15 +448,15 @@ def test_bottom_toolbar_right_aligns_cwd_and_truncates(tmp_path: Path) -> None:
         cwd=sub,
     )
 
-    wide = app._bottom_toolbar("", width=180).value
+    wide = app._bottom_toolbar("", width=230).value
     plain_wide = re.sub(r"</?b>", "", wide)
-    assert len(plain_wide) == 180
+    assert len(plain_wide) == 230
     assert plain_wide.endswith(f" {sub} ")
     assert "  " in plain_wide  # padded gap before right-aligned path
 
-    narrow = app._bottom_toolbar("", width=120).value
+    narrow = app._bottom_toolbar("", width=150).value
     plain_narrow = re.sub(r"</?b>", "", narrow)
-    assert len(plain_narrow) == 120
+    assert len(plain_narrow) == 150
     assert "…" in plain_narrow
     assert plain_narrow.rstrip().endswith(sub.name)
 
