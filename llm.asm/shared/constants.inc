@@ -42,9 +42,16 @@
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
+%define ASMBIN_VERSION_V3   3
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
+%define HDR_FLAG_Q4_0       8
+%define HDR_FLAG_NORM_TOPK_PROB 16
+%define HDR_FLAG_MOE        32
+%define HDR_FLAG_LM_HEAD_Q8 64
+%define HDR_FLAG_EMB_Q8     128
+%define HDR_FLAG_KV_FP16    256
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -68,6 +75,9 @@
 %define HDR_LAYER_STRIDE    88
 %define HDR_OFF_FINAL_NORM  96
 %define HDR_FILE_SIZE       104
+%define HDR_OFF_LM_HEAD     112
+%define HDR_N_EXPERTS       120
+%define HDR_TOP_K           124
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -137,7 +147,7 @@
 %define CTX_RMS_EPS         200         ; float32 (4B)
 %define CTX_ROPE_THETA      204         ; float32 (4B)
 
-; Scratch & KV-cache pointers (inside mmap arena)
+; Scratch & KV-cache pointers (inside mmap arena — 25 contiguous qwords)
 %define CTX_BUF_X           208
 %define CTX_BUF_XB          216
 %define CTX_BUF_Q           224
@@ -158,6 +168,23 @@
 %define CTX_BUF_PROMPT      344
 %define CTX_BUF_GEN         352
 %define CTX_BUF_PROBS       360
-%define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
-%define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_SIZE            384
+%define CTX_BUF_ROUTER      368
+%define CTX_BUF_MOE_OUT     376
+%define CTX_BUF_EXP_OUT     384
+%define CTX_BUF_TOPK_IDS    392
+%define CTX_BUF_TOPK_W      400
+
+; Non-buffer metadata fields
+%define CTX_FP16_SCALES     408         ; uint32: 0 = v1 fp32 scales, 1 = v2/v3 fp16 scales
+%define CTX_SCALE_SHIFT     412         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
+%define CTX_LM_HEAD_PTR     416
+%define CTX_N_EXPERTS       424
+%define CTX_TOP_K           432
+%define CTX_FLAGS           440
+%define CTX_EXPERT_STRIDE   448
+%define CTX_EXPERT_DOWN_OFF 456
+%define CTX_ROW_STRIDE_DIM  464
+%define CTX_ROW_STRIDE_QDIM 472
+%define CTX_ROW_STRIDE_HID  480
+%define CTX_VERSION         488
+%define CTX_SIZE            512

@@ -966,8 +966,13 @@ print_boot_banner:
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
-    mov     edi, 1
+    lea     rbx, [rel g_ctx]
     lea     rsi, [rel ban_q8]
+    test    qword [rbx + CTX_FLAGS], HDR_FLAG_Q4_0
+    jz      .ban_quant_ok
+    lea     rsi, [rel ban_q4]
+.ban_quant_ok:
+    mov     edi, 1
     call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
@@ -995,6 +1000,12 @@ print_boot_banner:
     mov     edi, 1
     mov     rsi, [rbx + CTX_MAX_SEQ]
     call    write_u64
+    test    qword [rbx + CTX_FLAGS], HDR_FLAG_MOE
+    jz      .ban_mod_nl
+    mov     edi, 1
+    lea     rsi, [rel ban_mod_moe]
+    call    write_cstr
+.ban_mod_nl:
     mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
@@ -1407,9 +1418,11 @@ ban_ram_mid:    db " MiB | Arena: ", 0
 ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
 ban_q8:         db "Q8_0 ", 0
+ban_q4:         db "Q4_0 ", 0
 ban_mib_hex:    db " MiB (0x", 0
 ban_mod_layers_sep: db "), ", 0
 ban_mod_ctx:    db "L, ctx=", 0
+ban_mod_moe:    db " MoE", 0
 ban_source:     db "  Source: ", 0
 ban_at_hex:     db " @ 0x", 0
 src_multiboot:  db "Multiboot module", 0
