@@ -26,8 +26,15 @@
 ;   dequant_row_q8_0  : (const void *row_ptr, float *out, uint64 K)
 ;   matmul_q8_0_range : (const void *W, const float *x, float *out,
 ;                        uint64 K, uint64 r0, uint64 r1)
+;   dequant_row_q4_0  : (const void *row_ptr, float *out, uint64 K)
+;   matmul_q4_0_range : (const void *W, const float *x, float *out,
+;                        uint64 K, uint64 r0, uint64 r1)
+;   matmul_f32_range  : (const float *W, const float *x, float *out,
+;                        uint64 K, uint64 r0, uint64 r1)
 ;   dot_f32_avx2      : (const float *a, const float *b, uint64 n) -> xmm0
 ;   saxpy_f32_avx2    : (float *dst, const float *src, uint64 n, float alpha)
+;   dot_f32_f16_avx2  : (const float *q, const uint16 *k_f16, uint64 n) -> xmm0
+;   saxpy_f32_f16_avx2: (float *dst, const uint16 *v_f16, uint64 n, float alpha)
 ; ============================================================================
 
 bits 64
@@ -55,8 +62,13 @@ global quantize_x_q8_0
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
+global dequant_row_q4_0
+global matmul_q4_0_range
+global matmul_f32_range
 global dot_f32_avx2
 global saxpy_f32_avx2
+global dot_f32_f16_avx2
+global saxpy_f32_f16_avx2
 
 ; ----------------------------------------------------------------------------
 ; void matmul_set_fp16(uint64 is_fp16)
@@ -165,14 +177,16 @@ dequant_row_q8_0:
 ; void quantize_x_q8_0(const float *x, uint64 K)
 ; rdi = x (f32), rsi = K (multiple of 32, <= Q8_MAX_K)
 ; Quantizes x into Q8_0 blocks of 32 ONCE before matmul dispatch:
-;   q8_xq[0..K-1]  : int8 in [-127, 127] (32-byte aligned, fits in L1D!)
-;   q8_xs[0..K/32] : float32 scale = max_abs / 127.0f
+;   q8_xq[0..K-1]      : int8 in [-127, 127] (32-byte aligned, fits in L1D!)
+;   q8_xs[0..K/32]     : float32 scale = max_abs / 127.0f
+;   q8_xsum[0..K/32]   : int32 8 * sum(xq[b*32 .. b*32+31]) for Q4_0 offset
 ; ----------------------------------------------------------------------------
 quantize_x_q8_0:
     mov     rcx, rsi
     shr     rcx, 5                      ; nb = K / 32
     lea     r9, [rel q8_xq]
     lea     r10, [rel q8_xs]
+    lea     r11, [rel q8_xsum]
 
 %if AVX1_ONLY
     vbroadcastss ymm12, [rel q8_abs_mask]
@@ -180,6 +194,8 @@ quantize_x_q8_0:
     vmovss  xmm14, [rel q8_f127]
     vxorps  xmm15, xmm15, xmm15
     vmovdqa xmm10, [rel q8_min_i8_16]
+    vmovdqa xmm11, [rel q8_ones_u8_16]
+    vmovdqa xmm9,  [rel q8_one16_8]
 %else
     vpbroadcastd ymm12, [rel q8_abs_mask]
     vmovss  xmm13, [rel q8_inv_127]
@@ -187,6 +203,8 @@ quantize_x_q8_0:
     vxorps  xmm15, xmm15, xmm15
     vmovdqa ymm11, [rel q8_pack_perm]
     vpbroadcastb ymm10, [rel q8_min_i8]
+    vpbroadcastb ymm9,  [rel q8_one_u8]
+    vpbroadcastw ymm8,  [rel q8_one16]
 %endif
 
     xor     eax, eax                    ; b = 0
@@ -257,6 +275,16 @@ quantize_x_q8_0:
     vpacksswb xmm2, xmm2, xmm3          ; elements 16..31 (int8)
     vpmaxsb xmm2, xmm2, xmm10           ; clamp >= -127
     vmovdqa [r9 + rdx + 16], xmm2       ; q8_xq[b*32+16 .. b*32+31]
+
+    vpmaddubsw xmm0, xmm11, xmm0        ; sum pairs xq[0..15] -> 8x int16
+    vpmaddubsw xmm2, xmm11, xmm2        ; sum pairs xq[16..31] -> 8x int16
+    vpaddw     xmm0, xmm0, xmm2         ; 8x int16
+    vpmaddwd   xmm0, xmm0, xmm9         ; 4x int32
+    vphaddd    xmm0, xmm0, xmm0
+    vphaddd    xmm0, xmm0, xmm0
+    vmovd      esi, xmm0
+    shl        esi, 3                   ; 8 * sum_x
+    mov        [r11 + rax*4], esi
 %else
     vpackssdw ymm0, ymm0, ymm1
     vpackssdw ymm2, ymm2, ymm3
@@ -265,6 +293,16 @@ quantize_x_q8_0:
     vpmaxsb ymm0, ymm0, ymm10           ; clamp >= -127 (prevents -128 overflow)
 
     vmovdqa [r9 + rdx], ymm0            ; q8_xq[b*32 .. b*32+31]
+
+    vpmaddubsw ymm0, ymm9, ymm0         ; 16x int16
+    vpmaddwd   ymm0, ymm0, ymm8         ; 8x int32
+    vextracti128 xmm4, ymm0, 1
+    vpaddd     xmm0, xmm0, xmm4         ; 4x int32
+    vphaddd    xmm0, xmm0, xmm0
+    vphaddd    xmm0, xmm0, xmm0
+    vmovd      esi, xmm0
+    shl        esi, 3                   ; 8 * sum_x
+    mov        [r11 + rax*4], esi
 %endif
 
     add     r8, 128
@@ -1133,20 +1171,747 @@ saxpy_f32_avx2:
 .done:
     ret
 
-%if FAST_Q8
-section .rodata
-align 32
-q8_pack_perm: dd 0, 4, 1, 5, 2, 6, 3, 7
-q8_abs_mask:  dd 0x7FFFFFFF
-q8_f127:      dd 127.0
-q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
-q8_one16:     dw 1
-q8_min_i8:    db -127
+; ----------------------------------------------------------------------------
+; void dequant_row_q4_0(const void *row_ptr, float *out, uint64 K)
+; rdi = row_ptr, rsi = out, rdx = K (multiple of 32)
+; Per-row split Q4_0 layout (block_size = 32):
+;   [row + 0 .. K/2 - 1]     : packed nibbles (byte j: lo=w[j]+8, hi=w[j+16]+8)
+;   [row + K/2 .. row_stride]: K/32 IEEE-754 FP16 scales
+; ----------------------------------------------------------------------------
+dequant_row_q4_0:
+    mov     r8, rdx
+    shr     r8, 1
+    add     r8, rdi                     ; scales_ptr = row_ptr + (K >> 1)
+    mov     rcx, rdx
+    shr     rcx, 5                      ; nb = K / 32
+    vmovdqa xmm14, [rel q4_mask_0f_16]
+    vmovdqa xmm15, [rel q4_bias_8_16]
+    xor     eax, eax                    ; b = 0
+.lp:
+    cmp     rax, rcx
+    jae     .done
+    movzx   r11d, word [r8 + rax*2]     ; fp16 scale[b]
+    vmovd   xmm4, r11d
+    vcvtph2ps xmm4, xmm4
 %if AVX1_ONLY
-align 16
-q8_one16_8:   times 8 dw 1
-q8_min_i8_16: times 16 db -127
+    vshufps xmm4, xmm4, xmm4, 0x00
+%else
+    vbroadcastss ymm4, xmm4
 %endif
+    mov     r9, rax
+    shl     r9, 4                       ; b * 16 (packed byte offset)
+    mov     r10, rax
+    shl     r10, 7                      ; b * 128 (out f32 offset)
+
+    vmovdqu xmm0, [rdi + r9]
+    vpand   xmm1, xmm0, xmm14           ; u_lo[0..15]
+    vpsrlw  xmm2, xmm0, 4
+    vpand   xmm2, xmm2, xmm14           ; u_hi[0..15]
+    vpsubb  xmm1, xmm1, xmm15           ; q[0..15] in [-8..7]
+    vpsubb  xmm2, xmm2, xmm15           ; q[16..31] in [-8..7]
+
+%if AVX1_ONLY
+    vpmovsxbd xmm5, xmm1
+    vpsrldq   xmm6, xmm1, 4
+    vpmovsxbd xmm6, xmm6
+    vpsrldq   xmm7, xmm1, 8
+    vpmovsxbd xmm7, xmm7
+    vpsrldq   xmm8, xmm1, 12
+    vpmovsxbd xmm8, xmm8
+    vcvtdq2ps xmm5, xmm5
+    vcvtdq2ps xmm6, xmm6
+    vcvtdq2ps xmm7, xmm7
+    vcvtdq2ps xmm8, xmm8
+    vmulps    xmm5, xmm5, xmm4
+    vmulps    xmm6, xmm6, xmm4
+    vmulps    xmm7, xmm7, xmm4
+    vmulps    xmm8, xmm8, xmm4
+    vmovups   [rsi + r10], xmm5
+    vmovups   [rsi + r10 + 16], xmm6
+    vmovups   [rsi + r10 + 32], xmm7
+    vmovups   [rsi + r10 + 48], xmm8
+
+    vpmovsxbd xmm5, xmm2
+    vpsrldq   xmm6, xmm2, 4
+    vpmovsxbd xmm6, xmm6
+    vpsrldq   xmm7, xmm2, 8
+    vpmovsxbd xmm7, xmm7
+    vpsrldq   xmm8, xmm2, 12
+    vpmovsxbd xmm8, xmm8
+    vcvtdq2ps xmm5, xmm5
+    vcvtdq2ps xmm6, xmm6
+    vcvtdq2ps xmm7, xmm7
+    vcvtdq2ps xmm8, xmm8
+    vmulps    xmm5, xmm5, xmm4
+    vmulps    xmm6, xmm6, xmm4
+    vmulps    xmm7, xmm7, xmm4
+    vmulps    xmm8, xmm8, xmm4
+    vmovups   [rsi + r10 + 64], xmm5
+    vmovups   [rsi + r10 + 80], xmm6
+    vmovups   [rsi + r10 + 96], xmm7
+    vmovups   [rsi + r10 + 112], xmm8
+%else
+    vpmovsxbd ymm5, xmm1
+    vpsrldq   xmm6, xmm1, 8
+    vpmovsxbd ymm6, xmm6
+    vpmovsxbd ymm7, xmm2
+    vpsrldq   xmm8, xmm2, 8
+    vpmovsxbd ymm8, xmm8
+    vcvtdq2ps ymm5, ymm5
+    vcvtdq2ps ymm6, ymm6
+    vcvtdq2ps ymm7, ymm7
+    vcvtdq2ps ymm8, ymm8
+    vmulps    ymm5, ymm5, ymm4
+    vmulps    ymm6, ymm6, ymm4
+    vmulps    ymm7, ymm7, ymm4
+    vmulps    ymm8, ymm8, ymm4
+    vmovups   [rsi + r10], ymm5
+    vmovups   [rsi + r10 + 32], ymm6
+    vmovups   [rsi + r10 + 64], ymm7
+    vmovups   [rsi + r10 + 96], ymm8
+%endif
+
+    inc     rax
+    jmp     .lp
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
+; void matmul_q4_0_range(const void *W, const float *x, float *out,
+;                        uint64 K, uint64 r0, uint64 r1)
+; 4-row register-blocked loop + 1-row tail loop.
+; Uses unaligned loads (row_stride = 18*(K/32) is not 64B-aligned).
+; ----------------------------------------------------------------------------
+%if FAST_Q8
+%macro Q4_Q8_1ROW 2
+    vmovdqu    xmm8, [%1 + rbx*8]
+    vpand      xmm9, xmm8, xmm12
+    vpsrlw     xmm8, xmm8, 4
+    vpand      xmm8, xmm8, xmm12
+    vpmaddubsw %2,   xmm9, xmm14
+    vpmaddubsw xmm8, xmm8, xmm15
+    vpaddw     %2,   %2,   xmm8
+    vpmaddwd   %2,   %2,   xmm13
+%endmacro
+
+matmul_q4_0_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56
+    ; [rsp + 0]  = out_ptr
+    ; [rsp + 8]  = rows_left (r1 - r0)
+    ; [rsp + 16] = row_stride
+    ; [rsp + 24] = stride4
+    ; [rsp + 32] = w_cur
+    ; [rsp + 40] = K_half (K >> 1)
+
+    mov     rax, r9
+    sub     rax, r8
+    jle     .exit
+    mov     [rsp + 8], rax
+
+    lea     rdx, [rdx + r8 * 4]
+    mov     [rsp + 0], rdx
+
+    mov     rax, rcx
+    shr     rax, 1                      ; K_half = K >> 1
+    mov     [rsp + 40], rax
+    mov     rbx, rcx
+    shr     rbx, 4                      ; K >> 4 (= 2 * n_blocks)
+    mov     r15, rbx
+    add     rbx, rax                    ; row_stride = (K >> 1) + (K >> 4)
+    mov     [rsp + 16], rbx
+    lea     rax, [rbx * 4]
+    mov     [rsp + 24], rax
+
+    mov     rax, r8
+    imul    rax, rbx
+    add     rax, rdi
+    mov     [rsp + 32], rax
+
+    lea     r12, [rel q8_xq]
+    lea     rbp, [rel q8_xs]
+    lea     rdi, [rel q8_xsum]
+    vmovdqa xmm12, [rel q4_mask_0f_16]
+    vmovdqa xmm13, [rel q8_one16_8]
+
+align 16
+.row4_lp:
+    cmp     qword [rsp + 8], 4
+    jb      .row1_check
+
+    mov     rax, [rsp + 32]             ; w0
+    mov     rbx, [rsp + 16]             ; row_stride
+    lea     rcx, [rax + rbx]            ; w1
+    lea     rdx, [rcx + rbx]            ; w2
+    lea     rsi, [rdx + rbx]            ; w3
+
+    mov     r14, [rsp + 40]             ; K_half
+    lea     r8,  [rax + r14]            ; s0
+    lea     r9,  [rcx + r14]            ; s1
+    lea     r10, [rdx + r14]            ; s2
+    lea     r11, [rsi + r14]            ; s3
+
+    vxorps  xmm0, xmm0, xmm0
+    xor     ebx, ebx                    ; b * 2
+    xor     r13d, r13d                  ; b * 32
+
+align 16
+.blk4_lp:
+    vmovdqa xmm14, [r12 + r13]          ; xq[0..15]
+    vmovdqa xmm15, [r12 + r13 + 16]     ; xq[16..31]
+
+    Q4_Q8_1ROW rax, xmm4
+    Q4_Q8_1ROW rcx, xmm5
+    Q4_Q8_1ROW rdx, xmm6
+    Q4_Q8_1ROW rsi, xmm7
+
+    vphaddd xmm4, xmm4, xmm5
+    vphaddd xmm6, xmm6, xmm7
+    vphaddd xmm4, xmm4, xmm6            ; [dot0, dot1, dot2, dot3]
+
+    vmovd   xmm8, [rdi + rbx*2]         ; q8_xsum[b] = 8 * sum(xq)
+    vpshufd xmm8, xmm8, 0x00
+    vpsubd  xmm4, xmm4, xmm8
+    vcvtdq2ps xmm4, xmm4
+
+    movzx   r14d, word [r8  + rbx]
+    vmovd   xmm5, r14d
+    movzx   r14d, word [r9  + rbx]
+    vpinsrw xmm5, xmm5, r14d, 1
+    movzx   r14d, word [r10 + rbx]
+    vpinsrw xmm5, xmm5, r14d, 2
+    movzx   r14d, word [r11 + rbx]
+    vpinsrw xmm5, xmm5, r14d, 3
+    vcvtph2ps xmm5, xmm5                ; [s0, s1, s2, s3]
+
+    vmovss  xmm6, [rbp + rbx*2]         ; q8_xs[b]
+    vshufps xmm6, xmm6, xmm6, 0x00
+    vmulps  xmm5, xmm5, xmm6
+%if AVX1_ONLY
+    vmulps  xmm4, xmm4, xmm5
+    vaddps  xmm0, xmm0, xmm4
+%else
+    vfmadd231ps xmm0, xmm4, xmm5
+%endif
+
+    add     r13, 32
+    add     rbx, 2
+    cmp     rbx, r15
+    jb      .blk4_lp
+
+    mov     rax, [rsp + 0]
+    vmovups [rax], xmm0
+    add     rax, 16
+    mov     [rsp + 0], rax
+    mov     rax, [rsp + 24]
+    add     [rsp + 32], rax
+    sub     qword [rsp + 8], 4
+    jmp     .row4_lp
+
+.row1_check:
+    cmp     qword [rsp + 8], 0
+    je      .exit
+
+.row1_lp:
+    mov     rax, [rsp + 32]             ; w_cur
+    mov     r8,  [rsp + 40]
+    add     r8,  rax                    ; s_cur
+    vxorps  xmm0, xmm0, xmm0
+    xor     ebx, ebx                    ; b * 2
+    xor     r13d, r13d                  ; b * 32
+
+.blk1_lp:
+    vmovdqu    xmm4, [rax + rbx*8]
+    vpand      xmm5, xmm4, xmm12
+    vpsrlw     xmm4, xmm4, 4
+    vpand      xmm4, xmm4, xmm12
+    vpmaddubsw xmm5, xmm5, [r12 + r13]
+    vpmaddubsw xmm4, xmm4, [r12 + r13 + 16]
+    vpaddw     xmm4, xmm4, xmm5
+    vpmaddwd   xmm4, xmm4, xmm13
+    vphaddd    xmm4, xmm4, xmm4
+    vphaddd    xmm4, xmm4, xmm4
+    vmovd      r14d, xmm4
+    sub        r14d, [rdi + rbx*2]
+    vcvtsi2ss  xmm4, xmm4, r14d
+
+    movzx      r14d, word [r8 + rbx]
+    vmovd      xmm5, r14d
+    vcvtph2ps  xmm5, xmm5
+    vmulss     xmm5, xmm5, [rbp + rbx*2]
+%if AVX1_ONLY
+    vmulss     xmm4, xmm4, xmm5
+    vaddss     xmm0, xmm0, xmm4
+%else
+    vfmadd231ss xmm0, xmm4, xmm5
+%endif
+
+    add     r13, 32
+    add     rbx, 2
+    cmp     rbx, r15
+    jb      .blk1_lp
+
+    mov     rax, [rsp + 0]
+    vmovss  [rax], xmm0
+    add     rax, 4
+    mov     [rsp + 0], rax
+    mov     rax, [rsp + 16]
+    add     [rsp + 32], rax
+    dec     qword [rsp + 8]
+    jnz     .row1_lp
+
+.exit:
+    add     rsp, 56
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+%else
+; FAST_Q8=0: Q4_0 x FP32 reference 4-row + 1-row tail
+%if AVX1_ONLY
+%macro Q4_F32_HALF_AVX1 3
+    ; %1 = row ptr, %2 = 0 (u_lo) or 4 (u_hi shift), %3 = dst/acc xmm8..11
+    vmovdqu xmm12, [%1 + rbx*8]
+%if %2
+    vpsrlw  xmm12, xmm12, 4
+%endif
+    vpand   xmm12, xmm12, xmm14
+    vpsubb  xmm12, xmm12, xmm15
+    vpmovsxbd xmm13, xmm12
+    vcvtdq2ps xmm13, xmm13
+    vmulps    xmm13, xmm13, xmm4
+%if %2 == 0
+    vmovaps   %3, xmm13
+%else
+    vaddps    %3, %3, xmm13
+%endif
+    vpsrldq   xmm12, xmm12, 4
+    vpmovsxbd xmm13, xmm12
+    vcvtdq2ps xmm13, xmm13
+    vmulps    xmm13, xmm13, xmm5
+    vaddps    %3, %3, xmm13
+    vpsrldq   xmm12, xmm12, 4
+    vpmovsxbd xmm13, xmm12
+    vcvtdq2ps xmm13, xmm13
+    vmulps    xmm13, xmm13, xmm6
+    vaddps    %3, %3, xmm13
+    vpsrldq   xmm12, xmm12, 4
+    vpmovsxbd xmm13, xmm12
+    vcvtdq2ps xmm13, xmm13
+    vmulps    xmm13, xmm13, xmm7
+    vaddps    %3, %3, xmm13
+%endmacro
+%else
+%macro Q4_F32_ROW_AVX2 3
+    vmovdqu   xmm12, [%1 + rbx*8]
+    vpand     xmm13, xmm12, xmm14
+    vpsrlw    xmm12, xmm12, 4
+    vpand     xmm12, xmm12, xmm14
+    vpsubb    xmm13, xmm13, xmm15
+    vpsubb    xmm12, xmm12, xmm15
+
+    vpmovsxbd ymm8,  xmm13
+    vpsrldq   xmm13, xmm13, 8
+    vpmovsxbd ymm9,  xmm13
+    vpmovsxbd ymm10, xmm12
+    vpsrldq   xmm12, xmm12, 8
+    vpmovsxbd ymm11, xmm12
+
+    vcvtdq2ps ymm8,  ymm8
+    vcvtdq2ps ymm9,  ymm9
+    vcvtdq2ps ymm10, ymm10
+    vcvtdq2ps ymm11, ymm11
+
+    vmulps      ymm8, ymm8,  ymm4
+    vfmadd231ps ymm8, ymm9,  ymm5
+    vfmadd231ps ymm8, ymm10, ymm6
+    vfmadd231ps ymm8, ymm11, ymm7
+
+    movzx     r14d, word [%2 + rbx]
+    vmovd     xmm9, r14d
+    vcvtph2ps xmm9, xmm9
+    vbroadcastss ymm9, xmm9
+    vfmadd231ps %3, ymm8, ymm9
+%endmacro
+%endif
+
+matmul_q4_0_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56
+
+    mov     rax, r9
+    sub     rax, r8
+    jle     .exit
+    mov     [rsp + 8], rax              ; rows_left
+
+    lea     rdx, [rdx + r8 * 4]
+    mov     [rsp + 0], rdx              ; out_ptr
+
+    mov     rax, rcx
+    shr     rax, 1
+    mov     [rsp + 40], rax             ; K_half
+    mov     rbx, rcx
+    shr     rbx, 4
+    mov     r15, rbx                    ; K >> 4 (= 2 * n_blocks)
+    add     rbx, rax                    ; row_stride
+    mov     [rsp + 16], rbx
+    lea     rax, [rbx * 4]
+    mov     [rsp + 24], rax             ; stride4
+
+    mov     rax, r8
+    imul    rax, rbx
+    add     rax, rdi
+    mov     [rsp + 32], rax             ; w_cur
+    mov     r12, rsi                    ; x_f32
+    vmovdqa xmm14, [rel q4_mask_0f_16]
+    vmovdqa xmm15, [rel q4_bias_8_16]
+
+.row4_lp:
+    cmp     qword [rsp + 8], 4
+    jb      .row1_check
+
+    mov     rax, [rsp + 32]             ; w0
+    mov     rbx, [rsp + 16]
+    lea     rcx, [rax + rbx]            ; w1
+    lea     rdx, [rcx + rbx]            ; w2
+    lea     rsi, [rdx + rbx]            ; w3
+
+    mov     r14, [rsp + 40]
+    lea     r8,  [rax + r14]            ; s0
+    lea     r9,  [rcx + r14]            ; s1
+    lea     r10, [rdx + r14]            ; s2
+    lea     r11, [rsi + r14]            ; s3
+
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    xor     ebx, ebx                    ; b * 2
+    xor     r13d, r13d                  ; b * 128
+
+.blk4_lp:
+%if AVX1_ONLY
+    vmovups xmm4, [r12 + r13]
+    vmovups xmm5, [r12 + r13 + 16]
+    vmovups xmm6, [r12 + r13 + 32]
+    vmovups xmm7, [r12 + r13 + 48]
+    Q4_F32_HALF_AVX1 rax, 0, xmm8
+    Q4_F32_HALF_AVX1 rcx, 0, xmm9
+    Q4_F32_HALF_AVX1 rdx, 0, xmm10
+    Q4_F32_HALF_AVX1 rsi, 0, xmm11
+
+    vmovups xmm4, [r12 + r13 + 64]
+    vmovups xmm5, [r12 + r13 + 80]
+    vmovups xmm6, [r12 + r13 + 96]
+    vmovups xmm7, [r12 + r13 + 112]
+    Q4_F32_HALF_AVX1 rax, 4, xmm8
+    Q4_F32_HALF_AVX1 rcx, 4, xmm9
+    Q4_F32_HALF_AVX1 rdx, 4, xmm10
+    Q4_F32_HALF_AVX1 rsi, 4, xmm11
+
+    movzx   r14d, word [r8 + rbx]
+    vmovd   xmm12, r14d
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+    vmulps  xmm8, xmm8, xmm12
+    vaddps  xmm0, xmm0, xmm8
+
+    movzx   r14d, word [r9 + rbx]
+    vmovd   xmm12, r14d
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+    vmulps  xmm9, xmm9, xmm12
+    vaddps  xmm1, xmm1, xmm9
+
+    movzx   r14d, word [r10 + rbx]
+    vmovd   xmm12, r14d
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+    vmulps  xmm10, xmm10, xmm12
+    vaddps  xmm2, xmm2, xmm10
+
+    movzx   r14d, word [r11 + rbx]
+    vmovd   xmm12, r14d
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+    vmulps  xmm11, xmm11, xmm12
+    vaddps  xmm3, xmm3, xmm11
+%else
+    vmovups ymm4, [r12 + r13]
+    vmovups ymm5, [r12 + r13 + 32]
+    vmovups ymm6, [r12 + r13 + 64]
+    vmovups ymm7, [r12 + r13 + 96]
+
+    Q4_F32_ROW_AVX2 rax, r8,  ymm0
+    Q4_F32_ROW_AVX2 rcx, r9,  ymm1
+    Q4_F32_ROW_AVX2 rdx, r10, ymm2
+    Q4_F32_ROW_AVX2 rsi, r11, ymm3
+%endif
+
+    add     r13, 128
+    add     rbx, 2
+    cmp     rbx, r15
+    jb      .blk4_lp
+
+%if AVX1_ONLY
+    vhaddps xmm0, xmm0, xmm1
+    vhaddps xmm2, xmm2, xmm3
+    vhaddps xmm0, xmm0, xmm2
+%else
+    vhaddps ymm0, ymm0, ymm1
+    vhaddps ymm2, ymm2, ymm3
+    vhaddps ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+%endif
+    mov     rax, [rsp + 0]
+    vmovups [rax], xmm0
+    add     rax, 16
+    mov     [rsp + 0], rax
+    mov     rax, [rsp + 24]
+    add     [rsp + 32], rax
+    sub     qword [rsp + 8], 4
+    jmp     .row4_lp
+
+.row1_check:
+    cmp     qword [rsp + 8], 0
+    je      .exit
+
+.row1_lp:
+    mov     rax, [rsp + 32]
+    mov     r8,  [rsp + 40]
+    add     r8,  rax                    ; s_cur
+    vxorps  ymm0, ymm0, ymm0
+    xor     ebx, ebx
+    xor     r13d, r13d
+
+.blk1_lp:
+%if AVX1_ONLY
+    vmovups xmm4, [r12 + r13]
+    vmovups xmm5, [r12 + r13 + 16]
+    vmovups xmm6, [r12 + r13 + 32]
+    vmovups xmm7, [r12 + r13 + 48]
+    Q4_F32_HALF_AVX1 rax, 0, xmm8
+
+    vmovups xmm4, [r12 + r13 + 64]
+    vmovups xmm5, [r12 + r13 + 80]
+    vmovups xmm6, [r12 + r13 + 96]
+    vmovups xmm7, [r12 + r13 + 112]
+    Q4_F32_HALF_AVX1 rax, 4, xmm8
+
+    movzx   r14d, word [r8 + rbx]
+    vmovd   xmm12, r14d
+    vcvtph2ps xmm12, xmm12
+    vshufps xmm12, xmm12, xmm12, 0x00
+    vmulps  xmm8, xmm8, xmm12
+    vaddps  xmm0, xmm0, xmm8
+%else
+    vmovups ymm4, [r12 + r13]
+    vmovups ymm5, [r12 + r13 + 32]
+    vmovups ymm6, [r12 + r13 + 64]
+    vmovups ymm7, [r12 + r13 + 96]
+    Q4_F32_ROW_AVX2 rax, r8, ymm0
+%endif
+    add     r13, 128
+    add     rbx, 2
+    cmp     rbx, r15
+    jb      .blk1_lp
+
+%if AVX1_ONLY
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+%else
+    vhaddps ymm0, ymm0, ymm0
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddss  xmm0, xmm0, xmm1
+%endif
+    mov     rax, [rsp + 0]
+    vmovss  [rax], xmm0
+    add     rax, 4
+    mov     [rsp + 0], rax
+    mov     rax, [rsp + 16]
+    add     [rsp + 32], rax
+    dec     qword [rsp + 8]
+    jnz     .row1_lp
+
+.exit:
+    add     rsp, 56
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
+
+; ----------------------------------------------------------------------------
+; void matmul_f32_range(const float *W_f32, const float *x_f32, float *out_f32,
+;                       uint64 K, uint64 r0, uint64 r1)
+; rdi = W_f32, rsi = x_f32, rdx = out_f32, rcx = K (multiple of 32), r8 = r0, r9 = r1
+; ----------------------------------------------------------------------------
+matmul_f32_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     rbx, r9
+    sub     rbx, r8                     ; rows_left = r1 - r0
+    jle     .exit
+
+    mov     r15, rcx                    ; K
+    lea     rbp, [rcx * 4]              ; row_stride_bytes = K * 4
+    mov     rax, r8
+    imul    rax, rbp
+    lea     r12, [rdi + rax]            ; w_cur = W_f32 + r0 * K * 4
+    mov     r13, rsi                    ; x_f32
+    lea     r14, [rdx + r8 * 4]         ; out_ptr = out_f32 + r0 * 4
+
+.lp:
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r15
+    call    dot_f32_avx2
+    vmovss  [r14], xmm0
+    add     r12, rbp
+    add     r14, 4
+    dec     rbx
+    jnz     .lp
+
+.exit:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; float dot_f32_f16_avx2(const float *q_f32, const uint16 *k_f16, uint64 n) -> xmm0
+; rdi = q_f32, rsi = k_f16, rdx = n (multiple of 32)
+; ----------------------------------------------------------------------------
+dot_f32_f16_avx2:
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    shl     rdx, 1                      ; n_bytes_f16 = n * 2
+    xor     eax, eax
+.lp:
+    cmp     rax, rdx
+    jae     .red
+    vcvtph2ps ymm4, [rsi + rax]
+    vcvtph2ps ymm5, [rsi + rax + 16]
+    vcvtph2ps ymm6, [rsi + rax + 32]
+    vcvtph2ps ymm7, [rsi + rax + 48]
+%if AVX1_ONLY
+    vmulps  ymm4, ymm4, [rdi + rax*2]
+    vmulps  ymm5, ymm5, [rdi + rax*2 + 32]
+    vmulps  ymm6, ymm6, [rdi + rax*2 + 64]
+    vmulps  ymm7, ymm7, [rdi + rax*2 + 96]
+    vaddps  ymm0, ymm0, ymm4
+    vaddps  ymm1, ymm1, ymm5
+    vaddps  ymm2, ymm2, ymm6
+    vaddps  ymm3, ymm3, ymm7
+%else
+    vfmadd231ps ymm0, ymm4, [rdi + rax*2]
+    vfmadd231ps ymm1, ymm5, [rdi + rax*2 + 32]
+    vfmadd231ps ymm2, ymm6, [rdi + rax*2 + 64]
+    vfmadd231ps ymm3, ymm7, [rdi + rax*2 + 96]
+%endif
+    add     rax, 64
+    jmp     .lp
+.red:
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+    ret
+
+; ----------------------------------------------------------------------------
+; void saxpy_f32_f16_avx2(float *dst_f32, const uint16 *v_f16, uint64 n, float alpha)
+; rdi = dst_f32, rsi = v_f16, rdx = n (multiple of 32), xmm0 = alpha
+; dst_f32[i] += alpha * float(v_f16[i])
+; ----------------------------------------------------------------------------
+saxpy_f32_f16_avx2:
+%if AVX1_ONLY
+    vshufps xmm7, xmm0, xmm0, 0x00
+    vinsertf128 ymm7, ymm7, xmm7, 1
+%else
+    vbroadcastss ymm7, xmm0
+%endif
+    shl     rdx, 1                      ; n_bytes_f16 = n * 2
+    xor     eax, eax
+.lp:
+    cmp     rax, rdx
+    jae     .done
+    vcvtph2ps ymm0, [rsi + rax]
+    vcvtph2ps ymm1, [rsi + rax + 16]
+    vcvtph2ps ymm2, [rsi + rax + 32]
+    vcvtph2ps ymm3, [rsi + rax + 48]
+%if AVX1_ONLY
+    vmulps  ymm0, ymm0, ymm7
+    vmulps  ymm1, ymm1, ymm7
+    vmulps  ymm2, ymm2, ymm7
+    vmulps  ymm3, ymm3, ymm7
+    vaddps  ymm0, ymm0, [rdi + rax*2]
+    vaddps  ymm1, ymm1, [rdi + rax*2 + 32]
+    vaddps  ymm2, ymm2, [rdi + rax*2 + 64]
+    vaddps  ymm3, ymm3, [rdi + rax*2 + 96]
+%else
+    vfmadd213ps ymm0, ymm7, [rdi + rax*2]
+    vfmadd213ps ymm1, ymm7, [rdi + rax*2 + 32]
+    vfmadd213ps ymm2, ymm7, [rdi + rax*2 + 64]
+    vfmadd213ps ymm3, ymm7, [rdi + rax*2 + 96]
+%endif
+    vmovups [rdi + rax*2], ymm0
+    vmovups [rdi + rax*2 + 32], ymm1
+    vmovups [rdi + rax*2 + 64], ymm2
+    vmovups [rdi + rax*2 + 96], ymm3
+    add     rax, 64
+    jmp     .lp
+.done:
+    ret
+
+section .rodata
+align 16
+q4_mask_0f_16: times 16 db 0x0F
+q4_bias_8_16:  times 16 db 8
+%if FAST_Q8
+align 32
+q8_pack_perm:  dd 0, 4, 1, 5, 2, 6, 3, 7
+q8_abs_mask:   dd 0x7FFFFFFF
+q8_f127:       dd 127.0
+q8_inv_127:    dd 0.007874015748031496       ; 1.0f / 127.0f
+q8_one16:      dw 1
+q8_one_u8:     db 1
+q8_min_i8:     db -127
+align 16
+q8_one16_8:    times 8 dw 1
+q8_ones_u8_16: times 16 db 1
+q8_min_i8_16:  times 16 db -127
 %endif
 
 section .bss
@@ -1157,4 +1922,6 @@ alignb 64
 q8_xq:        resb Q8_MAX_K
 alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
+alignb 64
+q8_xsum:      resd (Q8_MAX_K / 32)
 %endif

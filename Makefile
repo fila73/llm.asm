@@ -78,7 +78,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: all inference test-math check os os-check os-iso os-run os-run-nvdimm train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -155,10 +155,19 @@ os-check: $(OS_ELF)
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
 
+NVDIMM_MAXMEM ?= 64G
+
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
 		-kernel $(OS_ELF) -initrd "$(MODEL)" \
 		-append '$(CMDLINE)' -nographic
+
+os-run-nvdimm: $(OS_ELF)
+	qemu-system-x86_64 -enable-kvm -cpu host -M pc,nvdimm=on \
+		-m $(RAM),slots=2,maxmem=$(NVDIMM_MAXMEM) -smp $(SMP) \
+		-object memory-backend-file,id=nvmem0,share=off,mem-path="$(MODEL)" \
+		-device nvdimm,id=nvdimm0,memdev=nvmem0 \
+		-kernel $(OS_ELF) -append '$(CMDLINE)' -nographic
 
 # --- Phase 3 Targets ---
 $(TRAIN_BUILD):

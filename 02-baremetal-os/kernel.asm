@@ -42,6 +42,7 @@ extern qemu_shutdown
 
 extern mem_init
 extern smp_init
+extern acpi_find_nvdimm
 extern tp_shutdown
 extern model_init
 extern transformer_forward
@@ -109,6 +110,8 @@ kernel_main:
     mov     eax, 0x3F733333             ; 0.95f
     mov     [rel opt_topp], eax
     mov     qword [rel opt_rng], 42
+    mov     qword [rel g_cmd_model_addr], 0
+    mov     qword [rel g_cmd_model_size], 0
 
     ; Copy & parse Multiboot cmdline if present (flags bit 2 = 0x04)
     mov     eax, [r12 + MBI_FLAGS]
@@ -133,28 +136,72 @@ kernel_main:
     call    parse_cmdline
 .no_cmdline:
 
-    ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
+    ; Locate .asmbin model:
+    ;   1. Multiboot module (MBI_FLAGS & 0x08, mods_count >= 1)
+    ;   2. Cmdline model_addr= (and optional model_size=)
+    ;   3. ACPI NFIT NVDIMM (Byte Addressable Persistent Memory)
     mov     eax, [r12 + MBI_FLAGS]
     test    eax, 0x08
-    jz      .err_no_module
+    jz      .try_cmd_model
     mov     eax, [r12 + MBI_MODS_COUNT]
     test    eax, eax
-    jz      .err_no_module
+    jz      .try_cmd_model
 
     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
     mov     r14d, [rax + MB_MOD_END]    ; r14 = mod_end
     cmp     r14, r13
-    jbe     .err_no_module
-    mov     [rel g_mod_start], r13
-    mov     [rel g_mod_end], r14
+    jbe     .try_cmd_model
     mov     r15, r14
     sub     r15, r13                    ; r15 = mod_size
-    mov     [rel g_mod_size], r15
-
-    ; Verify ASML magic in physical RAM before anything else
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
+    lea     rax, [rel src_multiboot]
+    mov     [rel g_mod_src_ptr], rax
+    jmp     .model_found
+
+.try_cmd_model:
+    mov     r13, [rel g_cmd_model_addr]
+    test    r13, r13
+    jz      .try_nvdimm_model
+    mov     rax, 0x8000000000           ; 512 GiB identity-map limit
+    cmp     r13, rax
+    jae     .err_no_module
+    cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
+    jne     .err_bad_magic
+    mov     r15, [rel g_cmd_model_size]
+    test    r15, r15
+    jnz     .cmd_have_size
+    mov     r15, [r13 + HDR_FILE_SIZE]
+.cmd_have_size:
+    test    r15, r15
+    jz      .err_model
+    lea     r14, [r13 + r15]
+    lea     rax, [rel src_cmdline]
+    mov     [rel g_mod_src_ptr], rax
+    jmp     .model_found
+
+.try_nvdimm_model:
+    call    acpi_find_nvdimm            ; rax = spa_base, rdx = spa_length
+    test    rax, rax
+    jz      .err_no_module
+    mov     r13, rax
+    mov     rax, 0x8000000000           ; 512 GiB identity-map limit
+    cmp     r13, rax
+    jae     .err_no_module
+    cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
+    jne     .err_bad_magic
+    mov     r15, [r13 + HDR_FILE_SIZE]
+    test    r15, r15
+    jz      .err_model
+    lea     r14, [r13 + r15]
+    lea     rax, [rel src_nvdimm]
+    mov     [rel g_mod_src_ptr], rax
+
+.model_found:
+    mov     [rel g_mod_start], r13
+    mov     [rel g_mod_end], r14
+    mov     [rel g_mod_size], r15
 
     ; 3. Initialize bare-metal physical memory bump allocator
     mov     rdi, r12
@@ -911,7 +958,7 @@ print_boot_banner:
     lea     rsi, [rel msg_ms_nl]
     call    write_cstr
 
-    ; Model line
+    ; Model line: "  Model : Q8_0 <MiB> MiB (0x<hex_size>), <N_LAYERS>L, ctx=<MAX_SEQ>"
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
     mov     edi, 1
@@ -919,8 +966,13 @@ print_boot_banner:
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
+    lea     rbx, [rel g_ctx]
+    lea     rsi, [rel ban_q8]
+    test    qword [rbx + CTX_FLAGS], HDR_FLAG_Q4_0
+    jz      .ban_quant_ok
+    lea     rsi, [rel ban_q4]
+.ban_quant_ok:
     mov     edi, 1
-    lea     rsi, [rel ban_qwen]
     call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
@@ -929,21 +981,55 @@ print_boot_banner:
     mov     rsi, rax
     call    write_u64
     mov     edi, 1
-    lea     rsi, [rel ban_mod_at]
+    lea     rsi, [rel ban_mib_hex]
     call    write_cstr
-    mov     rdi, [rel g_mod_start]
+    mov     rdi, [rel g_mod_size]
     call    write_hex64_raw
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
-    lea     rsi, [rel ban_mod_ctx]
+    lea     rsi, [rel ban_mod_layers_sep]
     call    write_cstr
-    lea     rax, [rel g_ctx]
+    lea     rbx, [rel g_ctx]
     mov     edi, 1
-    mov     rsi, [rax + CTX_MAX_SEQ]
+    mov     rsi, [rbx + CTX_N_LAYERS]
     call    write_u64
     mov     edi, 1
-    lea     rsi, [rel msg_close_nl]
+    lea     rsi, [rel ban_mod_ctx]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rbx + CTX_MAX_SEQ]
+    call    write_u64
+    test    qword [rbx + CTX_FLAGS], HDR_FLAG_MOE
+    jz      .ban_mod_nl
+    mov     edi, 1
+    lea     rsi, [rel ban_mod_moe]
+    call    write_cstr
+.ban_mod_nl:
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+
+    ; Source line: "  Source: <Multiboot module|cmdline model_addr|ACPI NFIT NVDIMM> @ 0x<addr>"
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_source]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    mov     rsi, [rel g_mod_src_ptr]
+    call    write_cstr
+    mov     dil, VGA_ATTR_GREY
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_at_hex]
+    call    write_cstr
+    mov     rdi, [rel g_mod_start]
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
     call    write_cstr
 
     mov     dil, VGA_ATTR_CYAN
@@ -1274,10 +1360,32 @@ parse_cmdline:
     lea     rsi, [rel key_single_turn]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_model_addr
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_single_turn], eax
+    jmp     .tok_lp
+
+.chk_model_addr:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_model_addr]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_model_size
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_cmd_model_addr], rax
+    jmp     .tok_lp
+
+.chk_model_size:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_model_size]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_cmd_model_size], rax
     jmp     .tok_lp
 
 .done:
@@ -1295,7 +1403,7 @@ d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
 
 ban_line:       db "==============================================================================", 10, 0
-ban_title:      db "  asm-llm OS v2.0 | Bare-Metal Qwen3-0.6B in 100% Pure x86-64 Assembly", 10, 0
+ban_title:      db "  asm-llm OS v2.0 | Bare-Metal LLM Inference in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
 %if AVX1_ONLY
 ban_avx_tsc:    db " (AVX1+F16C, ", 0
@@ -1309,9 +1417,17 @@ ban_ram:        db "  RAM   : ", 0
 ban_ram_mid:    db " MiB | Arena: ", 0
 ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
-ban_qwen:       db "Qwen3-0.6B Q8_0 (", 0
-ban_mod_at:     db " MiB @ 0x", 0
-ban_mod_ctx:    db ", 28L, ctx=", 0
+ban_q8:         db "Q8_0 ", 0
+ban_q4:         db "Q4_0 ", 0
+ban_mib_hex:    db " MiB (0x", 0
+ban_mod_layers_sep: db "), ", 0
+ban_mod_ctx:    db "L, ctx=", 0
+ban_mod_moe:    db " MoE", 0
+ban_source:     db "  Source: ", 0
+ban_at_hex:     db " @ 0x", 0
+src_multiboot:  db "Multiboot module", 0
+src_cmdline:    db "cmdline model_addr", 0
+src_nvdimm:     db "ACPI NFIT NVDIMM", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
@@ -1365,6 +1481,8 @@ key_temp:         db "temp", 0
 key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
+key_model_addr:   db "model_addr", 0
+key_model_size:   db "model_size", 0
 
 %if AVX1_ONLY
 msg_err_avx2:   db "[FATAL] CPU lacks AVX+F16C+SSE4.1+XSAVE (use QEMU -cpu host)", 10, 0
@@ -1372,7 +1490,7 @@ msg_err_avx2:   db "[FATAL] CPU lacks AVX+F16C+SSE4.1+XSAVE (use QEMU -cpu host)
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 %endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
-msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
+msg_err_mod:    db "[FATAL] No .asmbin model found (pass -initrd, model_addr=, or ACPI NFIT NVDIMM)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
@@ -1385,6 +1503,9 @@ alignb 8
 g_mod_start:      resq 1
 g_mod_end:        resq 1
 g_mod_size:       resq 1
+g_mod_src_ptr:    resq 1
+g_cmd_model_addr: resq 1
+g_cmd_model_size: resq 1
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
 

@@ -24,6 +24,8 @@ extern enable_avx_fpu
 extern pit_delay_us
 extern timer_ns
 extern matmul_q8_0_range
+extern matmul_q4_0_range
+extern matmul_f32_range
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -34,9 +36,13 @@ section .text
 global smp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_matmul_q4_0
+global tp_matmul_f32
 %if FAST_Q8
 global tp_gqa_attn
 %endif
+global acpi_find_table
+global acpi_find_nvdimm
 global g_smp_total_cpus
 global g_smp_online_cpus
 global g_smp_apic_base
@@ -63,6 +69,7 @@ smp_init:
     mov     qword [rel tp_n_threads], 1
     mov     dword [rel tp_gen], 0
     mov     dword [rel tp_stop], 0
+    mov     dword [rel tp_job_type], TP_JOB_Q8_0
     mov     dword [rel smp_next_tid], 1
     mov     dword [rel g_smp_online_cpus], 1
     mov     dword [rel g_smp_total_cpus], 1
@@ -192,11 +199,11 @@ smp_init:
     jmp     .sipi2_lp
 
 .wait_aps:
-    ; Step 6: Wait until g_smp_online_cpus == r15 + 1 (or 150 ms timeout)
+    ; Step 6: Wait until g_smp_online_cpus == r15 + 1 (or 500 ms timeout)
     lea     rbp, [r15 + 1]
     call    timer_ns
     mov     r14, rax
-    add     r14, 150000000              ; 150 ms deadline
+    add     r14, 500000000              ; 500 ms deadline
 .wait_lp:
     mov     eax, [rel g_smp_online_cpus]
     cmp     rax, rbp
@@ -301,16 +308,15 @@ install_trampoline:
     ret
 
 ; ----------------------------------------------------------------------------
-; Internal: Discover ACPI RSDP -> RSDT/XSDT -> MADT ("APIC") -> ap_apic_ids[]
-; Returns eax = 1 if MADT found and parsed, 0 otherwise.
+; uint64 acpi_find_table(uint32 sig in edi) -> rax = table phys addr or 0
+; Scans RSDP (EBDA / BIOS ROM) -> XSDT (if rev >= 2, < 512 GiB) -> RSDT (< 512 GiB).
 ; ----------------------------------------------------------------------------
-acpi_discover_madt:
+acpi_find_table:
     push    rbx
     push    rbp
     push    r12
     push    r13
-    mov     dword [rel n_ap_ids], 0
-    mov     dword [rel g_smp_total_cpus], 1
+    mov     r13d, edi                   ; target 32-bit ACPI table signature
 
     ; 1. Scan EBDA (BDA 0x40E << 4, 1 KiB)
     movzx   rdi, word [abs 0x40E]
@@ -334,14 +340,14 @@ acpi_discover_madt:
 
 .have_rsdp:
     mov     rbx, rax                    ; rbx = RSDP ptr
-    ; Check ACPI revision >= 2 and valid 32-bit-accessible XSDT
+    mov     r10, 0x8000000000           ; 512 GiB identity-map limit
+    ; Check ACPI revision >= 2 and valid XSDT < 512 GiB
     cmp     byte [rbx + 15], 2
     jb      .use_rsdt
     mov     r12, [rbx + 24]             ; XSDT phys addr
     test    r12, r12
     jz      .use_rsdt
-    mov     rax, 0xF0000000
-    cmp     r12, rax
+    cmp     r12, r10
     jae     .use_rsdt
 
     ; Scan XSDT (8-byte entries starting at +36)
@@ -357,11 +363,10 @@ acpi_discover_madt:
     mov     rax, [r12 + 36 + rcx*8]
     test    rax, rax
     jz      .xsdt_next
-    mov     rdx, 0xF0000000
-    cmp     rax, rdx
+    cmp     rax, r10
     jae     .xsdt_next
-    cmp     dword [rax], 0x43495041     ; "APIC"
-    je      .parse_madt
+    cmp     dword [rax], r13d
+    je      .ret
 .xsdt_next:
     inc     ecx
     jmp     .xsdt_lp
@@ -370,8 +375,7 @@ acpi_discover_madt:
     mov     r12d, [rbx + 16]            ; RSDT phys addr (32-bit)
     test    r12, r12
     jz      .not_found
-    mov     rax, 0xF0000000
-    cmp     r12, rax
+    cmp     r12, r10
     jae     .not_found
 
     mov     ebp, [r12 + 4]              ; RSDT length
@@ -386,13 +390,92 @@ acpi_discover_madt:
     mov     eax, [r12 + 36 + rcx*4]
     test    eax, eax
     jz      .rsdt_next
-    cmp     eax, 0xF0000000
+    cmp     rax, r10
     jae     .rsdt_next
-    cmp     dword [rax], 0x43495041     ; "APIC"
-    je      .parse_madt
+    cmp     dword [rax], r13d
+    je      .ret
 .rsdt_next:
     inc     ecx
     jmp     .rsdt_lp
+
+.not_found:
+    xor     eax, eax
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; uint64 acpi_find_nvdimm(void) -> rax = spa_base (0 if none), rdx = spa_length
+; Walks ACPI "NFIT" subtables for Type 0 (System Physical Address Range) with
+; Byte Addressable Persistent Memory GUID 66F0D379-B4F3-4074-AC43-0D3318B78CDB.
+; ----------------------------------------------------------------------------
+acpi_find_nvdimm:
+    mov     edi, 0x5449464E             ; "NFIT"
+    call    acpi_find_table
+    test    rax, rax
+    jz      .none
+
+    mov     ecx, [rax + 4]              ; NFIT SDT length
+    cmp     ecx, 40
+    jb      .none
+    lea     r8, [rax + rcx]             ; nfit_end
+    lea     r9, [rax + 40]              ; cur = 36B SDT + 4B reserved
+    mov     r10, 0x4074B4F366F0D379     ; GUID low qword (LE)
+    mov     r11, 0xDB8CB718330D43AC     ; GUID high qword (LE)
+
+.lp:
+    lea     rax, [r9 + 4]
+    cmp     rax, r8
+    ja      .none
+    movzx   ecx, word [r9 + 0]          ; subtable type
+    movzx   edx, word [r9 + 2]          ; subtable length
+    cmp     edx, 4
+    jb      .none
+    lea     rax, [r9 + rdx]
+    cmp     rax, r8
+    ja      .none
+
+    test    ecx, ecx                    ; Type 0: SPA Range Structure
+    jnz     .next
+    cmp     edx, 56
+    jb      .next
+    cmp     [r9 + 16], r10
+    jne     .next
+    cmp     [r9 + 24], r11
+    jne     .next
+
+    mov     rax, [r9 + 32]              ; spa_base
+    mov     rdx, [r9 + 40]              ; spa_length
+    ret
+
+.next:
+    add     r9, rdx
+    jmp     .lp
+
+.none:
+    xor     eax, eax
+    xor     edx, edx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: Discover ACPI MADT ("APIC") -> ap_apic_ids[]
+; Returns eax = 1 if MADT found and parsed, 0 otherwise.
+; ----------------------------------------------------------------------------
+acpi_discover_madt:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    mov     dword [rel n_ap_ids], 0
+    mov     dword [rel g_smp_total_cpus], 1
+
+    mov     edi, 0x43495041             ; "APIC"
+    call    acpi_find_table
+    test    rax, rax
+    jz      .not_found
 
 .parse_madt:
     ; rax = MADT ("APIC") table pointer
@@ -564,25 +647,9 @@ ap_entry64:
 
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
-%if FAST_Q8
-    lea     r9, [r8 - 1]                ; N - 1
-    mov     rax, rcx
-    imul    rax, r12
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r14, rax                    ; r0
-
-    lea     rax, [r12 + 1]
-    cmp     rax, r8
-    je      .last_slice
-    imul    rax, rcx
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r15, rax                    ; r1
-    jmp     .run_slice
-%else
+%if !FAST_Q8
+    cmp     dword [rel tp_job_type], TP_JOB_Q8_0
+    jne     .ceil_slice
     mov     r9, rcx
     shr     r9, 2                       ; blocks4 = M / 4
 
@@ -603,6 +670,24 @@ ap_entry64:
     mov     r15, rax                    ; r1
     jmp     .run_slice
 %endif
+.ceil_slice:
+    lea     r9, [r8 - 1]                ; N - 1
+    mov     rax, rcx
+    imul    rax, r12
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r14, rax                    ; r0
+
+    lea     rax, [r12 + 1]
+    cmp     rax, r8
+    je      .last_slice
+    imul    rax, rcx
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r15, rax                    ; r1
+    jmp     .run_slice
 .last_slice:
     mov     r15, rcx                    ; r1 = M
 
@@ -613,14 +698,31 @@ ap_entry64:
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
-    mov     rcx, [rel tp_K]
+    mov     eax, [rel tp_job_type]
+    cmp     eax, TP_JOB_Q4_0
+    je      .run_q4
+    cmp     eax, TP_JOB_F32
+    je      .run_f32
 %if FAST_Q8
-    test    rcx, rcx
-    jz      .run_attn
+    cmp     eax, TP_JOB_GQA
+    je      .run_attn
 %endif
+    mov     rcx, [rel tp_K]
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range
+    jmp     .job_done
+.run_q4:
+    mov     rcx, [rel tp_K]
+    mov     r8,  r14
+    mov     r9,  r15
+    call    matmul_q4_0_range
+    jmp     .job_done
+.run_f32:
+    mov     rcx, [rel tp_K]
+    mov     r8,  r14
+    mov     r9,  r15
+    call    matmul_f32_range
     jmp     .job_done
 %if FAST_Q8
 .run_attn:
@@ -688,7 +790,9 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    mov     dword [rel tp_job_type], TP_JOB_Q8_0
 
+.dispatch_common:
     ; Full memory barrier + broadcast new generation to all spinning APs
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -697,30 +801,51 @@ tp_matmul_q8_0:
 .run_bsp_slice:
     ; Run BSP's own slice (tid = 0)
     mov     rax, [rel tp_M]
-%if FAST_Q8
-    lea     rax, [rax + rbx - 1]
-    xor     edx, edx
-    div     rbx                         ; r1 for tid = 0: ceil(M / N)
-%else
+%if !FAST_Q8
+    cmp     dword [rel tp_job_type], TP_JOB_Q8_0
+    jne     .bsp_ceil
     shr     rax, 2                      ; blocks4
     xor     edx, edx
     div     rbx
     shl     rax, 2                      ; r1 for tid = 0
+    jmp     .bsp_chk
+.bsp_ceil:
 %endif
+    lea     rax, [rax + rbx - 1]
+    xor     edx, edx
+    div     rbx                         ; r1 for tid = 0: ceil(M / N)
+.bsp_chk:
     test    rax, rax
     jz      .wait_workers
 
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
-    mov     rcx, [rel tp_K]
+    mov     ecx, [rel tp_job_type]
+    cmp     ecx, TP_JOB_Q4_0
+    je      .bsp_q4
+    cmp     ecx, TP_JOB_F32
+    je      .bsp_f32
 %if FAST_Q8
-    test    rcx, rcx
-    jz      .bsp_attn
+    cmp     ecx, TP_JOB_GQA
+    je      .bsp_attn
 %endif
+    mov     rcx, [rel tp_K]
     xor     r8d, r8d                    ; r0 = 0
     mov     r9,  rax                    ; r1
     call    matmul_q8_0_range
+    jmp     .wait_workers
+.bsp_q4:
+    mov     rcx, [rel tp_K]
+    xor     r8d, r8d
+    mov     r9,  rax
+    call    matmul_q4_0_range
+    jmp     .wait_workers
+.bsp_f32:
+    mov     rcx, [rel tp_K]
+    xor     r8d, r8d
+    mov     r9,  rax
+    call    matmul_f32_range
     jmp     .wait_workers
 %if FAST_Q8
 .bsp_attn:
@@ -760,11 +885,80 @@ tp_matmul_q8_0:
     xor     r8d, r8d                    ; r0 = 0
     jmp     matmul_q8_0_range
 
+; ----------------------------------------------------------------------------
+; void tp_matmul_q4_0(const void *W, const float *x, float *out, uint64 M, uint64 K)
+; ----------------------------------------------------------------------------
+tp_matmul_q4_0:
+%if FAST_Q8
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    push    r8
+    mov     rdi, rsi                    ; x
+    mov     rsi, r8                     ; K
+    call    quantize_x_q8_0
+    pop     r8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+%endif
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .q4_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_M], rcx
+    mov     [rel tp_K], r8
+    mov     dword [rel tp_job_type], TP_JOB_Q4_0
+    jmp     tp_matmul_q8_0.dispatch_common
+
+.q4_single:
+    mov     r9,  rcx
+    mov     rcx, r8
+    xor     r8d, r8d
+    jmp     matmul_q4_0_range
+
+; ----------------------------------------------------------------------------
+; void tp_matmul_f32(const float *W, const float *x, float *out, uint64 M, uint64 K)
+; ----------------------------------------------------------------------------
+tp_matmul_f32:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .f32_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_M], rcx
+    mov     [rel tp_K], r8
+    mov     dword [rel tp_job_type], TP_JOB_F32
+    jmp     tp_matmul_q8_0.dispatch_common
+
+.f32_single:
+    mov     r9,  rcx
+    mov     rcx, r8
+    xor     r8d, r8d
+    jmp     matmul_f32_range
+
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void tp_gqa_attn(uint64 layer_kv_base, uint64 pos, uint64 scale_gqa_packed,
 ;                  uint64 n_heads)
-; Dispatches GQA attention across SMP AP cores (tp_K = 0 signals attn job).
+; Dispatches GQA attention across SMP AP cores via TP_JOB_GQA.
 ; ----------------------------------------------------------------------------
 tp_gqa_attn:
     mov     rax, [rel tp_n_threads]
@@ -780,12 +974,8 @@ tp_gqa_attn:
     mov     [rel tp_x], rsi
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
-    mov     qword [rel tp_K], 0
-
-    mov     r12d, 1
-    lock xadd dword [rel tp_gen], r12d
-    inc     r12d
-    jmp     tp_matmul_q8_0.run_bsp_slice
+    mov     dword [rel tp_job_type], TP_JOB_GQA
+    jmp     tp_matmul_q8_0.dispatch_common
 
 .attn_single:
     mov     r8, rcx                     ; h1 = n_heads
@@ -890,6 +1080,7 @@ section .bss
 alignb 64
 tp_gen:            resd 1
 tp_stop:           resd 1
+tp_job_type:       resd 1
 tp_n_threads:      resq 1
 tp_W:              resq 1
 tp_x:              resq 1

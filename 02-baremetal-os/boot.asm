@@ -125,6 +125,33 @@ _start:
     cmp     ecx, 2048
     jb      .fill_pd
 
+    ; Check CPUID 0x80000001 EDX bit 26 (PDPE1GB) for 1 GiB huge pages (4..512 GiB)
+    mov     eax, 0x80000000
+    cpuid
+    cmp     eax, 0x80000001
+    jb      .no_1gb
+    mov     eax, 0x80000001
+    cpuid
+    bt      edx, 26
+    jnc     .no_1gb
+
+    ; Fill pdpt_table[4..511] (508 entries = 4..512 GiB) with 1 GiB huge pages (P|RW|PS = 0x83)
+    lea     edi, [pdpt_table + 4 * 8]
+    mov     ecx, 4
+.fill_pdpt_1gb:
+    mov     eax, ecx
+    shl     eax, 30
+    or      eax, 0x83                   ; low dword: phys[31:30] | P | RW | PS
+    mov     edx, ecx
+    shr     edx, 2                      ; high dword: phys[38:32]
+    mov     [edi], eax
+    mov     [edi + 4], edx
+    add     edi, 8
+    inc     ecx
+    cmp     ecx, 512
+    jb      .fill_pdpt_1gb
+.no_1gb:
+
     ; Load CR3 with PML4 physical address
     mov     eax, pml4_table
     mov     cr3, eax

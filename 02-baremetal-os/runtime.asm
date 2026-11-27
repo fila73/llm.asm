@@ -42,9 +42,9 @@ global g_arena_used_mb
 
 ; ----------------------------------------------------------------------------
 ; int64 mem_init(const void *mbi in rdi, uint64 mod_start in rsi, uint64 mod_end in rdx)
-; Finds the largest usable RAM region below 0xF0000000 (3.75 GiB, strictly
-; inside our 4 GiB identity map and below Local APIC MMIO) that does NOT
-; overlap [0, kernel_end) or [mod_start, mod_end).
+; Finds the largest usable RAM region up to 512 GiB (preserving [0xF0000000,
+; 0x100000000) PCI/APIC MMIO hole) that does NOT overlap [0, kernel_end) or
+; [mod_start, mod_end).
 ; Returns 0 on success, -1 if no usable heap found.
 ; ----------------------------------------------------------------------------
 mem_init:
@@ -105,64 +105,34 @@ mem_init:
     add     [rel total_ram_bytes], r9
     lea     r9,  [r8 + r9]              ; region end = start + length
 
-    ; Clamp to [min_floor, 0xF0000000)
-    cmp     r8, r14
-    jae     .s_ok
-    mov     r8, r14
-.s_ok:
+    ; Preserve [0xF0000000, 0x100000000) PCI/APIC MMIO hole:
+    ; - Regions starting < 0xF0000000 are clamped to [min_floor, 0xF0000000)
+    ; - Regions starting in [0xF0000000, 0x100000000) are skipped
+    ; - Regions starting >= 0x100000000 are accepted up to 0x8000000000 (512 GiB)
     mov     rax, 0xF0000000
+    cmp     r8, rax
+    jae     .chk_above_4g
+
+    cmp     r8, r14
+    jae     .low_s_ok
+    mov     r8, r14
+.low_s_ok:
     cmp     r9, rax
-    jbe     .e_ok
+    jbe     .consider_it
     mov     r9, rax
-.e_ok:
-    cmp     r9, r8
-    jbe     .mmap_next
+    jmp     .consider_it
 
-    ; Subtract [mod_start, mod_end) -> up to 2 candidate intervals:
-    ;   Candidate 1 (below module): [r8, min(r9, mod_start))
-    ;   Candidate 2 (above module): [max(r8, mod_end), r9)
-    cmp     r13, r12                    ; no module?
-    jbe     .try_whole
+.chk_above_4g:
+    mov     rax, 0x100000000
+    cmp     r8, rax
+    jb      .mmap_next
+    mov     rax, 0x8000000000           ; 512 GiB
+    cmp     r9, rax
+    jbe     .consider_it
+    mov     r9, rax
 
-    ; Check if region overlaps module at all
-    cmp     r9, r12
-    jbe     .try_whole
-    cmp     r8, r13
-    jae     .try_whole
-
-    ; Candidate 1: [r8, mod_start)
-    mov     rax, r12
-    cmp     rax, r8
-    jbe     .try_above
-    mov     rcx, rax
-    sub     rcx, r8
-    cmp     rcx, r15
-    jbe     .try_above
-    mov     r15, rcx
-    mov     [rel g_heap_base], r8
-    mov     [rel g_heap_end], rax
-
-.try_above:
-    ; Candidate 2: [mod_end, r9)
-    cmp     r9, r13
-    jbe     .mmap_next
-    mov     rcx, r9
-    sub     rcx, r13
-    cmp     rcx, r15
-    jbe     .mmap_next
-    mov     r15, rcx
-    mov     [rel g_heap_base], r13
-    mov     [rel g_heap_end], r9
-    jmp     .mmap_next
-
-.try_whole:
-    mov     rcx, r9
-    sub     rcx, r8
-    cmp     rcx, r15
-    jbe     .mmap_next
-    mov     r15, rcx
-    mov     [rel g_heap_base], r8
-    mov     [rel g_heap_end], r9
+.consider_it:
+    call    .consider_region
 
 .mmap_next:
     mov     eax, [rbx + 0]              ; entry size
@@ -176,35 +146,84 @@ mem_init:
     shl     rax, 10                     ; bytes above 1 MiB
     lea     r9, [rax + 0x00100000]
     mov     [rel total_ram_bytes], r9
+    mov     rbp, r9                     ; save full top
+
+    ; Low region below PCI/APIC hole: [r14, min(r9, 0xF0000000))
+    mov     r8, r14
     mov     rax, 0xF0000000
     cmp     r9, rax
-    jbe     .fb_eok
+    jbe     .fb_low
     mov     r9, rax
-.fb_eok:
-    ; Test below & above module inside [r14, r9)
-    mov     r8, r14
-    cmp     r12, r8
-    jbe     .fb_above
+.fb_low:
+    call    .consider_region
+
+    ; High region >= 4 GiB if mem_upper extends past 4 GiB
+    mov     r8, 0x100000000
+    cmp     rbp, r8
+    jbe     .mmap_done
+    mov     r9, rbp
+    mov     rax, 0x8000000000           ; 512 GiB
+    cmp     r9, rax
+    jbe     .fb_high
+    mov     r9, rax
+.fb_high:
+    call    .consider_region
+    jmp     .mmap_done
+
+; Internal helper for mem_init:
+; Evaluates interval [r8, r9), subtracting [r12, r13) if overlapping, and
+; updates [g_heap_base, g_heap_end) / r15 if a larger candidate is found.
+.consider_region:
+    cmp     r9, r8
+    jbe     .cr_done
+
+    ; Subtract [mod_start, mod_end) -> up to 2 candidate intervals:
+    ;   Candidate 1 (below module): [r8, min(r9, mod_start))
+    ;   Candidate 2 (above module): [max(r8, mod_end), r9)
+    cmp     r13, r12                    ; no module?
+    jbe     .cr_whole
+
+    ; Check if region overlaps module at all
+    cmp     r9, r12
+    jbe     .cr_whole
+    cmp     r8, r13
+    jae     .cr_whole
+
+    ; Candidate 1: [r8, mod_start)
     mov     rax, r12
-    cmp     rax, r9
-    jbe     .fb_c1
-    mov     rax, r9
-.fb_c1:
+    cmp     rax, r8
+    jbe     .cr_above
     mov     rcx, rax
     sub     rcx, r8
+    cmp     rcx, r15
+    jbe     .cr_above
     mov     r15, rcx
     mov     [rel g_heap_base], r8
     mov     [rel g_heap_end], rax
-.fb_above:
+
+.cr_above:
+    ; Candidate 2: [mod_end, r9)
     cmp     r9, r13
-    jbe     .mmap_done
+    jbe     .cr_done
     mov     rcx, r9
     sub     rcx, r13
     cmp     rcx, r15
-    jbe     .mmap_done
+    jbe     .cr_done
     mov     r15, rcx
     mov     [rel g_heap_base], r13
     mov     [rel g_heap_end], r9
+    ret
+
+.cr_whole:
+    mov     rcx, r9
+    sub     rcx, r8
+    cmp     rcx, r15
+    jbe     .cr_done
+    mov     r15, rcx
+    mov     [rel g_heap_base], r8
+    mov     [rel g_heap_end], r9
+.cr_done:
+    ret
 
 .mmap_done:
     ; Align heap_base up to 4096 bytes
@@ -338,9 +357,46 @@ str_eq:
     xor     eax, eax
     ret
 
+; uint64 parse_u64(const char *s in rdi) -> rax = value, rdx = end_ptr
+; Supports decimal or 0x/0X-prefixed hexadecimal integers.
 parse_u64:
     xor     eax, eax
-.lp:
+    cmp     byte [rdi], '0'
+    jne     .dec_lp
+    mov     dl, [rdi + 1]
+    cmp     dl, 'x'
+    je      .hex_pfx
+    cmp     dl, 'X'
+    jne     .dec_lp
+.hex_pfx:
+    add     rdi, 2
+.hex_lp:
+    movzx   edx, byte [rdi]
+    cmp     dl, '0'
+    jb      .done
+    cmp     dl, '9'
+    jbe     .hex_digit
+    cmp     dl, 'a'
+    jb      .chk_upper
+    cmp     dl, 'f'
+    ja      .done
+    sub     edx, 'a' - 10
+    jmp     .hex_acc
+.chk_upper:
+    cmp     dl, 'A'
+    jb      .done
+    cmp     dl, 'F'
+    ja      .done
+    sub     edx, 'A' - 10
+    jmp     .hex_acc
+.hex_digit:
+    sub     edx, '0'
+.hex_acc:
+    shl     rax, 4
+    add     rax, rdx
+    inc     rdi
+    jmp     .hex_lp
+.dec_lp:
     movzx   edx, byte [rdi]
     sub     edx, '0'
     cmp     edx, 9
@@ -348,8 +404,9 @@ parse_u64:
     imul    rax, rax, 10
     add     rax, rdx
     inc     rdi
-    jmp     .lp
+    jmp     .dec_lp
 .done:
+    mov     rdx, rdi
     ret
 
 parse_f32:
