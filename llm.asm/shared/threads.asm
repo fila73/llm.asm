@@ -26,6 +26,8 @@ default rel
 
 extern sys_mmap_anon
 extern matmul_q8_0_range
+extern matmul_q4_0_range
+extern matmul_f32_range
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -36,6 +38,8 @@ section .text
 global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_matmul_q4_0
+global tp_matmul_f32
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -60,6 +64,7 @@ tp_init:
     mov     [rel tp_n_threads], rdi
     mov     dword [rel tp_gen], 0
     mov     dword [rel tp_stop], 0
+    mov     dword [rel tp_job_type], TP_JOB_Q8_0
     mov     dword [rel tp_waiters], 0
 
     ; Clear per-worker completion slots
@@ -158,27 +163,9 @@ tp_init:
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
     mov     r8, [rel tp_n_threads]
-%if FAST_Q8
-    ; Ceiling-balanced partitioning: r0 = (tid*M + N - 1) / N, r1 = ((tid+1)*M + N - 1) / N
-    ; Guarantees tid=0 always gets work first and 1-row/1-head balance across 1..64T.
-    lea     r9, [r8 - 1]                ; N - 1
-    mov     rax, rcx
-    imul    rax, r12
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r14, rax                    ; r0
-
-    lea     rax, [r12 + 1]
-    cmp     rax, r8
-    je      .last_slice
-    imul    rax, rcx
-    add     rax, r9
-    xor     edx, edx
-    div     r8
-    mov     r15, rax                    ; r1
-    jmp     .run_slice
-%else
+%if !FAST_Q8
+    cmp     dword [rel tp_job_type], TP_JOB_Q8_0
+    jne     .ceil_slice
     mov     r9, rcx
     shr     r9, 2                       ; blocks4 = M / 4
 
@@ -199,6 +186,26 @@ tp_init:
     mov     r15, rax                    ; r1
     jmp     .run_slice
 %endif
+.ceil_slice:
+    ; Ceiling-balanced partitioning: r0 = (tid*M + N - 1) / N, r1 = ((tid+1)*M + N - 1) / N
+    ; Guarantees tid=0 always gets work first and 1-row/1-head balance across 1..64T.
+    lea     r9, [r8 - 1]                ; N - 1
+    mov     rax, rcx
+    imul    rax, r12
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r14, rax                    ; r0
+
+    lea     rax, [r12 + 1]
+    cmp     rax, r8
+    je      .last_slice
+    imul    rax, rcx
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r15, rax                    ; r1
+    jmp     .run_slice
 .last_slice:
     mov     r15, rcx                    ; r1 = M
 
@@ -209,14 +216,31 @@ tp_init:
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
-    mov     rcx, [rel tp_K]
+    mov     eax, [rel tp_job_type]
+    cmp     eax, TP_JOB_Q4_0
+    je      .run_q4
+    cmp     eax, TP_JOB_F32
+    je      .run_f32
 %if FAST_Q8
-    test    rcx, rcx
-    jz      .run_attn
+    cmp     eax, TP_JOB_GQA
+    je      .run_attn
 %endif
+    mov     rcx, [rel tp_K]
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range
+    jmp     .job_done
+.run_q4:
+    mov     rcx, [rel tp_K]
+    mov     r8,  r14
+    mov     r9,  r15
+    call    matmul_q4_0_range
+    jmp     .job_done
+.run_f32:
+    mov     rcx, [rel tp_K]
+    mov     r8,  r14
+    mov     r9,  r15
+    call    matmul_f32_range
     jmp     .job_done
 %if FAST_Q8
 .run_attn:
@@ -293,7 +317,9 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    mov     dword [rel tp_job_type], TP_JOB_Q8_0
 
+.dispatch_common:
     ; Release barrier: atomically increment generation and capture new gen in r12d
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -312,30 +338,51 @@ tp_matmul_q8_0:
 
 .run_main_slice:
     mov     rax, [rel tp_M]
-%if FAST_Q8
-    lea     rax, [rax + rbx - 1]
-    xor     edx, edx
-    div     rbx                         ; r1 for tid = 0: ceil(M / N)
-%else
+%if !FAST_Q8
+    cmp     dword [rel tp_job_type], TP_JOB_Q8_0
+    jne     .main_ceil
     shr     rax, 2                      ; blocks4
     xor     edx, edx
     div     rbx
     shl     rax, 2                      ; r1 for tid = 0
+    jmp     .main_chk
+.main_ceil:
 %endif
+    lea     rax, [rax + rbx - 1]
+    xor     edx, edx
+    div     rbx                         ; r1 for tid = 0: ceil(M / N)
+.main_chk:
     test    rax, rax
     jz      .wait_workers
 
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
-    mov     rcx, [rel tp_K]
+    mov     ecx, [rel tp_job_type]
+    cmp     ecx, TP_JOB_Q4_0
+    je      .main_q4
+    cmp     ecx, TP_JOB_F32
+    je      .main_f32
 %if FAST_Q8
-    test    rcx, rcx
-    jz      .main_attn
+    cmp     ecx, TP_JOB_GQA
+    je      .main_attn
 %endif
+    mov     rcx, [rel tp_K]
     xor     r8d, r8d                    ; r0 = 0
     mov     r9,  rax                    ; r1
     call    matmul_q8_0_range
+    jmp     .wait_workers
+.main_q4:
+    mov     rcx, [rel tp_K]
+    xor     r8d, r8d
+    mov     r9,  rax
+    call    matmul_q4_0_range
+    jmp     .wait_workers
+.main_f32:
+    mov     rcx, [rel tp_K]
+    xor     r8d, r8d
+    mov     r9,  rax
+    call    matmul_f32_range
     jmp     .wait_workers
 %if FAST_Q8
 .main_attn:
@@ -375,11 +422,82 @@ tp_matmul_q8_0:
     xor     r8d, r8d                    ; r0 = 0
     jmp     matmul_q8_0_range
 
+; ----------------------------------------------------------------------------
+; void tp_matmul_q4_0(const void *W, const float *x, float *out, uint64 M, uint64 K)
+; rdi = W, rsi = x (f32), rdx = out (f32), rcx = M, r8 = K
+; ----------------------------------------------------------------------------
+tp_matmul_q4_0:
+%if FAST_Q8
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    push    r8
+    mov     rdi, rsi                    ; x
+    mov     rsi, r8                     ; K
+    call    quantize_x_q8_0
+    pop     r8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+%endif
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .q4_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_M], rcx
+    mov     [rel tp_K], r8
+    mov     dword [rel tp_job_type], TP_JOB_Q4_0
+    jmp     tp_matmul_q8_0.dispatch_common
+
+.q4_single:
+    mov     r9,  rcx                    ; r1 = M
+    mov     rcx, r8                     ; K
+    xor     r8d, r8d                    ; r0 = 0
+    jmp     matmul_q4_0_range
+
+; ----------------------------------------------------------------------------
+; void tp_matmul_f32(const float *W, const float *x, float *out, uint64 M, uint64 K)
+; rdi = W_f32, rsi = x_f32, rdx = out_f32, rcx = M, r8 = K
+; ----------------------------------------------------------------------------
+tp_matmul_f32:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .f32_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_M], rcx
+    mov     [rel tp_K], r8
+    mov     dword [rel tp_job_type], TP_JOB_F32
+    jmp     tp_matmul_q8_0.dispatch_common
+
+.f32_single:
+    mov     r9,  rcx                    ; r1 = M
+    mov     rcx, r8                     ; K
+    xor     r8d, r8d                    ; r0 = 0
+    jmp     matmul_f32_range
+
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void tp_gqa_attn(uint64 layer_kv_base, uint64 pos, uint64 scale_gqa_packed,
 ;                  uint64 n_heads)
-; Dispatches GQA attention across the thread pool (tp_K = 0 signals attn job).
+; Dispatches GQA attention across the thread pool via TP_JOB_GQA.
 ; ----------------------------------------------------------------------------
 tp_gqa_attn:
     mov     rax, [rel tp_n_threads]
@@ -395,23 +513,8 @@ tp_gqa_attn:
     mov     [rel tp_x], rsi
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
-    mov     qword [rel tp_K], 0         ; K == 0 -> gqa_attn_range job
-
-    mov     r12d, 1
-    lock xadd dword [rel tp_gen], r12d
-    inc     r12d
-
-    cmp     dword [rel tp_waiters], 0
-    je      tp_matmul_q8_0.run_main_slice
-    lea     rdi, [rel tp_gen]
-    mov     esi, FUTEX_WAKE_PRIVATE
-    mov     edx, FUTEX_WAKE_ALL
-    xor     r10d, r10d
-    xor     r8d, r8d
-    xor     r9d, r9d
-    mov     eax, SYS_futex
-    syscall
-    jmp     tp_matmul_q8_0.run_main_slice
+    mov     dword [rel tp_job_type], TP_JOB_GQA
+    jmp     tp_matmul_q8_0.dispatch_common
 
 .attn_single:
     mov     r8, rcx                     ; h1 = n_heads
@@ -423,6 +526,7 @@ section .bss
 alignb 64
 tp_gen:       resd 1
 tp_stop:      resd 1
+tp_job_type:  resd 1
 tp_n_threads: resq 1
 tp_W:         resq 1
 tp_x:         resq 1

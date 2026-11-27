@@ -17,6 +17,7 @@
 ;   vec_add_avx2     : (float *dst_inout, const float *src, uint64 n)
 ;   argmax_f32       : (const float *x, uint64 n) -> uint64
 ;   sample_top_p     : (float *logits, float *probs, uint64 vocab, float temp, float topp, uint64 *rng_state) -> uint64
+;   moe_topk_select  : (const float *probs, uint64 n_experts, uint64 top_k, uint32 *out_ids, float *out_weights, uint64 norm_flag)
 ; ============================================================================
 
 bits 64
@@ -43,6 +44,7 @@ global silu_mul_avx2
 global vec_add_avx2
 global argmax_f32
 global sample_top_p
+global moe_topk_select
 
 ; ----------------------------------------------------------------------------
 ; ymm0 = fast_expf_avx2(ymm0)
@@ -1011,6 +1013,96 @@ sample_top_p:
 .ret_rax:
     add     rsp, 24
     pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void moe_topk_select(const float *probs_f32, uint64 n_experts, uint64 top_k,
+;                      uint32 *out_ids_u32, float *out_weights_f32, uint64 norm_flag)
+; rdi = probs_f32, rsi = n_experts, rdx = top_k,
+; rcx = out_ids_u32, r8 = out_weights_f32, r9 = norm_flag
+; Selects top_k highest probabilities in descending order without mutating probs.
+; Tie-break: strictly greater (vucomiss ja) so lowest index wins on equal values.
+; If norm_flag != 0 and sum > 0, divides each selected weight by sum.
+; ----------------------------------------------------------------------------
+moe_topk_select:
+    push    rbx
+    push    r12
+    push    r13
+
+    xor     r10d, r10d                  ; k = 0
+.k_lp:
+    cmp     r10, rdx
+    jae     .k_done
+
+    xor     r11d, r11d                  ; j = 0
+    xor     r12d, r12d                  ; found = 0
+    xor     r13d, r13d                  ; best_idx = 0
+.j_lp:
+    cmp     r11, rsi
+    jae     .j_done
+
+    ; Check if j is already in out_ids_u32[0 .. k-1]
+    xor     ebx, ebx                    ; m = 0
+.dup_lp:
+    cmp     rbx, r10
+    jae     .not_dup
+    cmp     dword [rcx + rbx*4], r11d
+    je      .next_j
+    inc     rbx
+    jmp     .dup_lp
+
+.not_dup:
+    vmovss  xmm1, [rdi + r11*4]
+    test    r12d, r12d
+    jz      .take_j
+    vucomiss xmm1, xmm0
+    jbe     .next_j
+.take_j:
+    vmovss  xmm0, xmm1, xmm1
+    mov     r13d, r11d
+    mov     r12d, 1
+.next_j:
+    inc     r11
+    jmp     .j_lp
+
+.j_done:
+    mov     dword [rcx + r10*4], r13d
+    vmovss  [r8 + r10*4], xmm0
+    inc     r10
+    jmp     .k_lp
+
+.k_done:
+    test    r9, r9
+    jz      .done
+
+    vxorps  xmm0, xmm0, xmm0            ; sum = 0.0f
+    xor     r10d, r10d
+.sum_lp:
+    cmp     r10, rdx
+    jae     .sum_done
+    vaddss  xmm0, xmm0, [r8 + r10*4]
+    inc     r10
+    jmp     .sum_lp
+
+.sum_done:
+    vxorps  xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    jbe     .done
+
+    xor     r10d, r10d
+.norm_lp:
+    cmp     r10, rdx
+    jae     .done
+    vmovss  xmm1, [r8 + r10*4]
+    vdivss  xmm1, xmm1, xmm0
+    vmovss  [r8 + r10*4], xmm1
+    inc     r10
+    jmp     .norm_lp
+
+.done:
     pop     r13
     pop     r12
     pop     rbx

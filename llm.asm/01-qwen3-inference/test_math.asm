@@ -22,7 +22,7 @@ default rel
 %define FAST_Q8 1
 %endif
 
-%define IN_TOTAL_BYTES (2304 + 576 + 544)
+%define IN_TOTAL_BYTES (2304 + 576 + 544 + 6716)
 
 extern sys_write_all
 extern sys_exit_group
@@ -31,11 +31,17 @@ extern fast_sincosf
 extern init_rope_freqs
 extern rmsnorm_avx2
 extern silu_mul_avx2
+extern moe_topk_select
 extern matmul_set_fp16
 %if FAST_Q8
 extern quantize_x_q8_0
 %endif
 extern matmul_q8_0_range
+extern dequant_row_q4_0
+extern matmul_q4_0_range
+extern matmul_f32_range
+extern dot_f32_f16_avx2
+extern saxpy_f32_f16_avx2
 
 section .text
 global _start
@@ -150,6 +156,65 @@ _start:
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
 
+    ; 7. matmul_q4_0_range (M=7, K=128) + dequant_row_q4_0 (row 0, K=128)
+%if FAST_Q8
+    lea     rdi, [rel in_q4_x]
+    mov     rsi, 128
+    call    quantize_x_q8_0
+%endif
+    lea     rdi, [rel in_q4_w]
+    lea     rsi, [rel in_q4_x]
+    lea     rdx, [rel out_q4]
+    mov     rcx, 128            ; K
+    xor     r8d, r8d            ; r0 = 0
+    mov     r9,  7              ; r1 = 7
+    call    matmul_q4_0_range
+
+    lea     rdi, [rel in_q4_w]
+    lea     rsi, [rel out_dq_q4]
+    mov     rdx, 128
+    call    dequant_row_q4_0
+
+    ; 8. dot_f32_f16_avx2 (n=128)
+    lea     rdi, [rel in_kv_q]
+    lea     rsi, [rel in_kv_k]
+    mov     rdx, 128
+    call    dot_f32_f16_avx2
+    vmovss  [rel out_dot_f16], xmm0
+
+    ; 9. saxpy_f32_f16_avx2 (n=128)
+    lea     rdi, [rel in_sax_dst]
+    lea     rsi, [rel in_sax_v]
+    mov     rdx, 128
+    vmovss  xmm0, [rel in_sax_alpha]
+    call    saxpy_f32_f16_avx2
+
+    ; 10. matmul_f32_range (M=7, K=128)
+    lea     rdi, [rel in_f32_w]
+    lea     rsi, [rel in_f32_x]
+    lea     rdx, [rel out_f32_mm]
+    mov     rcx, 128            ; K
+    xor     r8d, r8d            ; r0 = 0
+    mov     r9,  7              ; r1 = 7
+    call    matmul_f32_range
+
+    ; 11. moe_topk_select (n_experts=16, top_k=4, norm=0 and norm=1)
+    lea     rdi, [rel in_moe_probs]
+    mov     rsi, 16
+    mov     rdx, 4
+    lea     rcx, [rel out_topk_ids0]
+    lea     r8,  [rel out_topk_w0]
+    xor     r9d, r9d
+    call    moe_topk_select
+
+    lea     rdi, [rel in_moe_probs]
+    mov     rsi, 16
+    mov     rdx, 4
+    lea     rcx, [rel out_topk_ids1]
+    lea     r8,  [rel out_topk_w1]
+    mov     r9,  1
+    call    moe_topk_select
+
     ; Write all outputs to stdout
     mov     edi, 1
     lea     rsi, [rel out_exp]
@@ -191,6 +256,51 @@ _start:
     mov     edx, 32             ; 8 f32 (v2 fp16 scales)
     call    sys_write_all
 
+    mov     edi, 1
+    lea     rsi, [rel out_q4]
+    mov     edx, 28             ; 7 f32 (Q4_0 matmul)
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_dq_q4]
+    mov     edx, 512            ; 128 f32 (dequant_row_q4_0)
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_dot_f16]
+    mov     edx, 4              ; 1 f32 (dot_f32_f16_avx2)
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel in_sax_dst]
+    mov     edx, 512            ; 128 f32 (saxpy_f32_f16_avx2)
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_f32_mm]
+    mov     edx, 28             ; 7 f32 (matmul_f32_range)
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_topk_ids0]
+    mov     edx, 16             ; 4 u32
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_topk_w0]
+    mov     edx, 16             ; 4 f32
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_topk_ids1]
+    mov     edx, 16             ; 4 u32
+    call    sys_write_all
+
+    mov     edi, 1
+    lea     rsi, [rel out_topk_w1]
+    mov     edx, 16             ; 4 f32
+    call    sys_write_all
+
     xor     edi, edi
     call    sys_exit_group
 
@@ -202,21 +312,39 @@ f_eps:   dd 1.0e-6
 section .bss
 alignb 64
 ; Contiguous input block (read in one read_all)
-in_exp:   resb 256              ; 64 f32
-in_sc:    resb 256              ; 64 f32
-in_rms_x: resb 512              ; 128 f32
-in_rms_w: resb 512              ; 128 f32
-in_gate:  resb 256              ; 64 f32
-in_up:    resb 256              ; 64 f32
-in_mm_x:  resb 256              ; 64 f32
-in_mm_w:  resb 576              ; 8 * (64 + 8) v1 fp32 scales
-in_mm_w16: resb 544             ; 8 * (64 + 4) v2 fp16 scales
+in_exp:       resb 256              ; 64 f32
+in_sc:        resb 256              ; 64 f32
+in_rms_x:     resb 512              ; 128 f32
+in_rms_w:     resb 512              ; 128 f32
+in_gate:      resb 256              ; 64 f32
+in_up:        resb 256              ; 64 f32
+in_mm_x:      resb 256              ; 64 f32
+in_mm_w:      resb 576              ; 8 * (64 + 8) v1 fp32 scales
+in_mm_w16:    resb 544              ; 8 * (64 + 4) v2 fp16 scales
+in_q4_x:      resb 512              ; 128 f32
+in_q4_w:      resb 504              ; 7 * 72 (K=128 Q4_0)
+in_kv_q:      resb 512              ; 128 f32
+in_kv_k:      resb 256              ; 128 f16
+in_sax_dst:   resb 512              ; 128 f32
+in_sax_v:     resb 256              ; 128 f16
+in_sax_alpha: resb 4                ; 1 f32
+in_f32_w:     resb 3584             ; 7 * 128 f32
+in_f32_x:     resb 512              ; 128 f32
+in_moe_probs: resb 64               ; 16 f32
 
 alignb 64
-out_exp:  resb 256
-out_sin:  resb 256
-out_cos:  resb 256
-out_rope: resb 512
-out_rms:  resb 512
-out_mm:   resb 32
-out_mm16: resb 32
+out_exp:      resb 256
+out_sin:      resb 256
+out_cos:      resb 256
+out_rope:     resb 512
+out_rms:      resb 512
+out_mm:       resb 32
+out_mm16:     resb 32
+out_q4:       resb 28
+out_dq_q4:    resb 512
+out_dot_f16:  resb 4
+out_f32_mm:   resb 28
+out_topk_ids0: resb 16
+out_topk_w0:   resb 16
+out_topk_ids1: resb 16
+out_topk_w1:   resb 16
