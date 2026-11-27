@@ -81,6 +81,9 @@ LOCAL_COMMANDS: dict[str, str] = {
 }
 
 REMOTE_COMMANDS: dict[str, str] = {
+    "/temp": "Teplota vzorkování (/temp [0.0..2.0], 0=deterministický)",
+    "/topp": "Top-p práh (/topp [0.01..1.0], výchozí 0.95)",
+    "/seed": "RNG seed pro vzorkování (/seed [číslo|random])",
     "/bench": "Spustí vestavěný benchmark na bare-metal OS",
     "/think": "Zapne Qwen3 <think> uvažování",
     "/nothink": "Vypne <think> (přímá odpověď)",
@@ -91,6 +94,9 @@ REMOTE_COMMANDS: dict[str, str] = {
 
 ALL_COMMANDS: dict[str, str] = {**LOCAL_COMMANDS, **REMOTE_COMMANDS}
 _REMOTE_OS_COMMANDS: set[str] = {
+    "/temp",
+    "/topp",
+    "/seed",
     "/bench",
     "/think",
     "/nothink",
@@ -100,6 +106,8 @@ _REMOTE_OS_COMMANDS: set[str] = {
     "/halt",
     "/help",
 }
+
+_SAMPLING_MODE_RE = re.compile(r"\[mode\]\s+temp=([0-9.]+)\s+topp=([0-9.]+)\s+seed=(\d+)")
 
 VM_DEFAULTS: dict[int, tuple[str, int]] = {
     250: ("Qwen3-0.6B Q8_0", 2048),
@@ -257,6 +265,9 @@ class AiosReplApp:
         workflow_mode: str = "on",
         max_retries: int = 3,
         auto_render: bool = True,
+        init_temp: float | None = None,
+        init_topp: float | None = None,
+        init_seed: str | None = None,
     ) -> None:
         if workflow_mode not in {"on", "fast", "off"}:
             raise ValueError(f"Invalid workflow_mode: {workflow_mode!r}")
@@ -268,6 +279,16 @@ class AiosReplApp:
         )
         self.model_label = model_label
         self.think_mode = False
+        self.temp = 0.0
+        self.topp = 0.95
+        self.seed = "42"
+        self._pending_sampling_cmds: list[str] = []
+        if init_temp is not None:
+            self._pending_sampling_cmds.append(f"/temp {init_temp:g}")
+        if init_topp is not None:
+            self._pending_sampling_cmds.append(f"/topp {init_topp:g}")
+        if init_seed is not None:
+            self._pending_sampling_cmds.append(f"/seed {init_seed}")
         self.submit_with_enter_ref = [True]
         self.ctx_used = 0
         self.ctx_max = default_ctx_max
@@ -402,6 +423,11 @@ class AiosReplApp:
 
         if "[chat] context full, resetting KV-cache" in result.raw_text:
             self.tools_primed = False
+        mode_match = _SAMPLING_MODE_RE.search(result.raw_text)
+        if mode_match:
+            self.temp = float(mode_match.group(1))
+            self.topp = float(mode_match.group(2))
+            self.seed = mode_match.group(3)
 
         self.history_turns.append(
             {
@@ -939,6 +965,7 @@ class AiosReplApp:
                 f"[cyan]VM {self.transport.vmid}@{self.transport.host}[/cyan] · "
                 f"{self.vm_status_str} · ctx={self.ctx_used}/{self.ctx_max} · "
                 f"think={'ON' if self.think_mode else 'OFF'} · "
+                f"temp={self.temp:.2f} · topp={self.topp:.2f} · seed={self.seed} · "
                 f"tools={tools_state} · "
                 f"WF:{self.workflow_mode.upper()} · "
                 f"view={'RAW' if self.raw_mode else 'MD'} · auto_render={'ON' if self.auto_render else 'OFF'} · last={lat}"
@@ -1005,6 +1032,8 @@ class AiosReplApp:
     def _bottom_toolbar(self, buffer_text: str, width: int | None = None) -> HTML:
         byte_len = len(prepare_serial_line(expand_shortcodes(buffer_text))[0].encode("utf-8"))
         mode_think = "THINK" if self.think_mode else "DIRECT"
+        if self.temp > 0.0:
+            mode_think = f"{mode_think}·T:{self.temp:g}"
         mode_view = "RAW" if self.raw_mode else ("MD+R" if self.auto_render else "MD")
         mode_tools = (
             "TOOLS:OFF"
@@ -1039,9 +1068,23 @@ class AiosReplApp:
             return HTML(f"{left_html}{' ' * gap}{html.escape(right_text)} ")
         return HTML(f"{left_html} | {html.escape(cwd_str)} ")
 
+    def _apply_initial_sampling(self) -> None:
+        if not self._pending_sampling_cmds:
+            return
+        cmds = self._pending_sampling_cmds[:]
+        self._pending_sampling_cmds.clear()
+        for cmd_line in cmds:
+            res = self.transport.send_line(cmd_line)
+            m = _SAMPLING_MODE_RE.search(res.raw_text)
+            if m:
+                self.temp = float(m.group(1))
+                self.topp = float(m.group(2))
+                self.seed = m.group(3)
+
     def run_once(self, prompt: str) -> int:
         """Run a single prompt non-interactively and exit."""
         try:
+            self._apply_initial_sampling()
             self.send_and_render(prompt)
             return 0
         except Exception as exc:
@@ -1050,6 +1093,7 @@ class AiosReplApp:
 
     def run_repl(self) -> int:
         """Start interactive prompt_toolkit REPL loop."""
+        self._apply_initial_sampling()
         self._print_banner()
         kb = build_key_bindings(self.submit_with_enter_ref)
         session: PromptSession[str] = PromptSession(

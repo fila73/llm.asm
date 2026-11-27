@@ -31,6 +31,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=120.0,
         help="Idle serial stall timeout in seconds (default: 120.0)",
     )
+    parser.add_argument(
+        "--temp",
+        type=float,
+        default=None,
+        help="Initial sampling temperature (0.0 = greedy, e.g. 0.7 = varied)",
+    )
+    parser.add_argument(
+        "--topp",
+        type=float,
+        default=None,
+        help="Initial top-p nucleus threshold (default in OS: 0.95)",
+    )
+    parser.add_argument(
+        "--seed",
+        default=None,
+        help="Initial RNG seed (<uint64> or 'random')",
+    )
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
     parser.add_argument("--install-font", action="store_true", help="Install Obel Mono font and exit")
     parser.add_argument("--mock", action="store_true", help="Use offline mock transport instead of SSH")
@@ -96,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         workflow_mode=args.workflow,
         max_retries=max(1, args.max_retries),
         auto_render=not args.no_auto_render,
+        init_temp=args.temp,
+        init_topp=args.topp,
+        init_seed=args.seed,
     )
 
     if args.once is not None:

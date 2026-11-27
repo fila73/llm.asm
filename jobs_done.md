@@ -81,3 +81,6 @@
 19. **Idle sériový timeout & automatický `/render` po odpovědi (`cli/aios_cli/transport.py`, `app.py`, `__main__.py`)**:
     - V `_build_remote_relay_script` přepnut pevný `120s` celkový timeout na `idle_timeout` (`120s` bez nových bajtů, resetovaný každým příchozím chunkem, max celkový strop `1800s`), doplněny CLI přepínače `--timeout` a `--no-auto-render`.
     - Automatický `/render` (`Rich Markdown` po dokončení streamu) zapnut jako výchozí (`MD+R` ve statusbaru) s přepínáním přes `/render on|off` (`48 passed` v `pytest cli/tests`).
+20. **Živé přepínání vzorkování `/temp`, `/topp`, `/seed` (`llm.asm/02-baremetal-os/kernel.asm` + `aios-cli`)**:
+    - Do bare-metal kernelu přidán `str_prefix_cmd` a živé REPL příkazy `/temp [float]` (`>= 0`), `/topp [float]` (`[0.01, 1.0]`) a `/seed [u64|random]` (přes `rdtsc`) bez nutnosti restartu VM; nasazeno do obou ISO (`asm-llm-30b-os.iso` i `asm-llm-os.iso`).
+    - V `aios-cli` doplněny příkazy, `--temp`/`--topp`/`--seed` přepínače, zobrazení v `/status` a statusbaru (`T:...` při `temp > 0`), prošlo `49 passed` v `pytest cli/tests` a živě ověřeny rozdílné výstupy na VM `252` s `temp=0.7 topp=0.9 seed=random`.

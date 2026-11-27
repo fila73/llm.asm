@@ -542,3 +542,40 @@ def test_auto_render_default_and_toggle_and_idle_timeout_script(tmp_path: Path) 
 
     assert app.handle_input("/render on") is True
     assert app.auto_render is True
+
+
+def test_sampling_commands_temp_topp_seed_and_cli_flags(tmp_path: Path) -> None:
+    from aios_cli.__main__ import build_parser
+
+    parser = build_parser()
+    parsed = parser.parse_args(["--mock", "--temp", "0.7", "--topp", "0.9", "--seed", "random"])
+    assert parsed.temp == 0.7
+    assert parsed.topp == 0.9
+    assert parsed.seed == "random"
+
+    transport = MockTransport(vmid=252)
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=transport,
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+        init_temp=0.7,
+        init_topp=0.9,
+        init_seed="1234",
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=140)
+    assert app.run_once("hello") == 0
+    assert transport.sent_lines[:3] == ["/temp 0.7", "/topp 0.9", "/seed 1234"]
+    assert app.temp == 0.7
+    assert app.topp == 0.9
+    assert app.seed == "1234"
+    assert "DIRECT·T:0.7" in app._bottom_toolbar("", width=180).value
+
+    assert app.handle_input("/seed random") is True
+    assert app.seed == "987654321"
+    assert app.handle_input("/temp 0") is True
+    assert app.temp == 0.0
+    assert "DIRECT·T:" not in app._bottom_toolbar("", width=180).value
+    assert app.handle_input("/status") is True
+    assert "temp=0.00 · topp=0.90 · seed=987654321" in out_buf.getvalue()

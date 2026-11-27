@@ -376,6 +376,9 @@ class MockTransport:
         self.status_text = status_text
         self.sent_lines: list[str] = []
         self.think_enabled: bool = False
+        self.temp: float = 0.0
+        self.topp: float = 0.95
+        self.seed: int = 42
         self.ctx_used: int = 0
         self.ctx_max: int = 2048
         self.canned_responses: list[str] = []
@@ -409,6 +412,35 @@ class MockTransport:
             stats = None
         elif cmd == "/halt":
             body = "Powering off bare-metal VM..."
+            stats = None
+        elif cmd == "/temp" or cmd.startswith("/temp "):
+            arg = cmd[5:].strip()
+            if arg:
+                try:
+                    self.temp = max(0.0, float(arg))
+                except ValueError:
+                    pass
+            mode_lbl = "greedy" if self.temp <= 0.0 else "sampling"
+            body = f"[mode] temp={self.temp:.2f} topp={self.topp:.2f} seed={self.seed} ({mode_lbl})"
+            stats = None
+        elif cmd == "/topp" or cmd.startswith("/topp "):
+            arg = cmd[5:].strip()
+            if arg:
+                try:
+                    self.topp = min(1.0, max(0.01, float(arg)))
+                except ValueError:
+                    pass
+            mode_lbl = "greedy" if self.temp <= 0.0 else "sampling"
+            body = f"[mode] temp={self.temp:.2f} topp={self.topp:.2f} seed={self.seed} ({mode_lbl})"
+            stats = None
+        elif cmd == "/seed" or cmd.startswith("/seed "):
+            arg = cmd[5:].strip()
+            if arg.lower() in {"random", "rand"}:
+                self.seed = 987654321
+            elif arg.isdigit():
+                self.seed = max(1, int(arg))
+            mode_lbl = "greedy" if self.temp <= 0.0 else "sampling"
+            body = f"[mode] temp={self.temp:.2f} topp={self.topp:.2f} seed={self.seed} ({mode_lbl})"
             stats = None
         else:
             if self.canned_responses:
