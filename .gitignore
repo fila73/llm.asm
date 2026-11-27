@@ -13,3 +13,6 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+cli/.venv/
+cli/*.egg-info/
+.pytest_cache/
