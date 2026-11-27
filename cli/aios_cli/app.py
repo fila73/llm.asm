@@ -92,6 +92,11 @@ _REMOTE_OS_COMMANDS: set[str] = {
     "/help",
 }
 
+VM_DEFAULTS: dict[int, tuple[str, int]] = {
+    250: ("Qwen3-0.6B Q8_0", 2048),
+    252: ("Qwen3-30B-A3B MoE Q4_0", 40960),
+}
+
 _EMOJI_TOKEN_RE = re.compile(r":([a-z0-9_+-]*)$")
 
 
@@ -247,10 +252,14 @@ class AiosReplApp:
             raise ValueError(f"Invalid workflow_mode: {workflow_mode!r}")
         self.transport: SerialTransport = transport or BareMetalSerialTransport()
         self.raw_mode = raw_mode
+        model_label, default_ctx_max = VM_DEFAULTS.get(
+            transport.vmid, ("Bare-Metal LLM", 2048)
+        )
+        self.model_label = model_label
         self.think_mode = False
         self.submit_with_enter_ref = [True]
         self.ctx_used = 0
-        self.ctx_max = 2048
+        self.ctx_max = default_ctx_max
         self.vm_status_str = "unknown"
         self.last_prompt: str | None = None
         self.last_answer: str = ""
@@ -276,7 +285,7 @@ class AiosReplApp:
 
         info = Text()
         info.append("AIOS CLI", style="bold cyan")
-        info.append(" · Bare-Metal Qwen3-0.6B over Proxmox Serial\n", style="bold white")
+        info.append(f" · Bare-Metal {self.model_label} over Proxmox Serial\n", style="bold white")
         info.append(
             f"VM {self.transport.vmid}@{self.transport.host} ({self.vm_status_str})\n",
             style="dim",

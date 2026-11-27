@@ -13,7 +13,7 @@ from .transport import BareMetalSerialTransport, MockTransport
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aios-cli",
-        description="Interactive terminal CLI for bare-metal Qwen3-0.6B OS over Proxmox serial.",
+        description="Interactive terminal CLI for bare-metal LLM OS over Proxmox serial.",
     )
     parser.add_argument("--host", default="10.0.1.63", help="Proxmox host IP/hostname (default: 10.0.1.63)")
     parser.add_argument("--user", default="root", help="SSH username (default: root)")

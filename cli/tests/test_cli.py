@@ -245,3 +245,26 @@ def test_repl_app_commands_and_mock_transport(tmp_path: Path) -> None:
     assert transport.sent_lines[-1] != "/halt"
     assert app.handle_input("/halt", confirm_fn=lambda: "y") is False
     assert transport.sent_lines[-1] == "/halt"
+
+
+def test_vm_defaults_banner_and_initial_ctx(tmp_path: Path) -> None:
+    from io import StringIO
+    from rich.console import Console
+
+    t252 = MockTransport(vmid=252)
+    buf252 = StringIO()
+    app252 = AiosReplApp(transport=t252, no_color=True, history_path=tmp_path / "h252")
+    app252.console = Console(file=buf252, no_color=True, width=120)
+    app252._print_banner()
+    assert app252.ctx_max == 40960
+    assert "Qwen3-30B-A3B MoE Q4_0" in buf252.getvalue()
+    assert "ctx 0/40960" in app252._bottom_toolbar("").value
+
+    t250 = MockTransport(vmid=250)
+    buf250 = StringIO()
+    app250 = AiosReplApp(transport=t250, no_color=True, history_path=tmp_path / "h250")
+    app250.console = Console(file=buf250, no_color=True, width=120)
+    app250._print_banner()
+    assert app250.ctx_max == 2048
+    assert "Qwen3-0.6B Q8_0" in buf250.getvalue()
+    assert "ctx 0/2048" in app250._bottom_toolbar("").value
