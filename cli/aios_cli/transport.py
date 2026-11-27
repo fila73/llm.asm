@@ -1,0 +1,506 @@
+"""Serial socket over SSH transport and protocol utilities for asm-llm OS."""
+
+from __future__ import annotations
+
+import base64
+import codecs
+import re
+import subprocess
+import time
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+
+@dataclass(slots=True)
+class TurnStats:
+    """Telemetry metrics emitted by the bare-metal kernel after a turn."""
+
+    prefill_tok: int = 0
+    prefill_ms: float = 0.0
+    prefill_tps: float = 0.0
+    decode_tok: int = 0
+    decode_ms: float = 0.0
+    decode_tps: float = 0.0
+    cores: int = 0
+    ctx_used: int = 0
+    ctx_max: int = 0
+
+
+@dataclass(slots=True)
+class TurnResult:
+    """Completed response from a single serial command or prompt turn."""
+
+    answer: str
+    raw_text: str
+    stats: TurnStats | None = None
+    elapsed_s: float = 0.0
+
+
+class SerialTransport(Protocol):
+    """Abstract transport interface for communicating with the bare-metal VM."""
+
+    host: str
+    user: str
+    vmid: int
+
+    def send_line(
+        self,
+        line: str,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> TurnResult: ...
+
+    def vm_status(self) -> str: ...
+
+
+_PREFILL_RE = re.compile(
+    r"\[asm-llm-os\]\s+prefill:\s*(\d+)\s+tok\s+in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s\)"
+)
+_DECODE_RE = re.compile(
+    r"\[asm-llm-os\]\s+decode\s*:\s*(\d+)\s+tok\s+in\s+([\d.]+)\s+ms\s+\(([\d.]+)\s+tok/s,\s*cores=(\d+)\)\s*ctx=(\d+)/(\d+)"
+)
+_TELEMETRY_LINE_RE = re.compile(r"^\[asm-llm-os\]\s+(?:prefill|decode|boot)\s*:.*$")
+_PROMPT_MARKER = "asm-llm> "
+
+
+def parse_stats_lines(text: str) -> TurnStats | None:
+    """Parse `[asm-llm-os] prefill:` and `[asm-llm-os] decode :` telemetry lines."""
+    prefill_match = _PREFILL_RE.search(text)
+    decode_match = _DECODE_RE.search(text)
+    if not prefill_match and not decode_match:
+        return None
+
+    stats = TurnStats()
+    if prefill_match:
+        stats.prefill_tok = int(prefill_match.group(1))
+        stats.prefill_ms = float(prefill_match.group(2))
+        stats.prefill_tps = float(prefill_match.group(3))
+    if decode_match:
+        stats.decode_tok = int(decode_match.group(1))
+        stats.decode_ms = float(decode_match.group(2))
+        stats.decode_tps = float(decode_match.group(3))
+        stats.cores = int(decode_match.group(4))
+        stats.ctx_used = int(decode_match.group(5))
+        stats.ctx_max = int(decode_match.group(6))
+    return stats
+
+
+def prepare_serial_line(prompt: str, max_bytes: int = 1023) -> tuple[str, bool, bool]:
+    """Normalize a prompt into a single UTF-8 line capped at `max_bytes`.
+
+    Replaces internal CR/LF sequences with a single space, strips other ASCII
+    control characters (< 0x20), and truncates cleanly on a UTF-8 character
+    boundary if the encoded length exceeds `max_bytes`.
+
+    Returns:
+        `(line_str, was_multiline, was_truncated)`
+    """
+    was_multiline = "\n" in prompt or "\r" in prompt
+    normalized = prompt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    cleaned = "".join(ch for ch in normalized if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return cleaned, was_multiline, False
+
+    cut = max_bytes
+    while cut > 0:
+        try:
+            truncated = encoded[:cut].decode("utf-8")
+            return truncated, was_multiline, True
+        except UnicodeDecodeError:
+            cut -= 1
+    return "", was_multiline, True
+
+
+_TELEMETRY_PREFIX = "[asm-llm-os]"
+
+
+def _is_partial_line_marker(tail: str) -> bool:
+    """Return True if an unterminated trailing segment could be telemetry or prompt."""
+    if not tail:
+        return False
+    stripped = tail.lstrip()
+    if not stripped:
+        return False
+    return (
+        _TELEMETRY_PREFIX.startswith(stripped)
+        or stripped.startswith(_TELEMETRY_PREFIX)
+        or _PROMPT_MARKER.startswith(stripped)
+        or stripped.startswith(_PROMPT_MARKER)
+    )
+
+
+def clean_serial_output(
+    raw_text: str, sent_line: str, streaming: bool = False
+) -> tuple[str, TurnStats | None]:
+    """Extract clean answer text and telemetry stats from raw serial output."""
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+
+    if sent_line:
+        if text.startswith(sent_line):
+            text = text[len(sent_line) :]
+            if text.startswith("\n"):
+                text = text[1:]
+        elif streaming and sent_line.startswith(text):
+            return "", None
+
+    if streaming and "\n" in text:
+        head, tail = text.rsplit("\n", 1)
+        if _is_partial_line_marker(tail):
+            text = head
+    elif streaming and _is_partial_line_marker(text):
+        return "", None
+
+    if text.endswith(_PROMPT_MARKER):
+        text = text[: -len(_PROMPT_MARKER)]
+    elif _PROMPT_MARKER in text:
+        idx = text.rfind(_PROMPT_MARKER)
+        if text[idx + len(_PROMPT_MARKER) :].strip() == "":
+            text = text[:idx]
+
+    stats = parse_stats_lines(text)
+    kept_lines: list[str] = []
+    for line in text.split("\n"):
+        if _TELEMETRY_LINE_RE.match(line.strip()):
+            continue
+        kept_lines.append(line)
+
+    if streaming:
+        # Hold trailing newlines so a trailing `\n` before `[asm-llm-os]` isn't flushed early
+        answer = "\n".join(kept_lines).strip("\n")
+    else:
+        answer = "\n".join(kept_lines).strip("\n")
+    return answer, stats
+
+
+def _build_remote_relay_script(
+    vmid: int,
+    payload_b64: str,
+    timeout: float,
+    max_total_timeout: float = 1800.0,
+) -> str:
+    """Build a self-contained Python UNIX-socket relay script for Proxmox host."""
+    sock_path = f"/var/run/qemu-server/{vmid}.serial0"
+    return f"""
+import base64, select, socket, sys, time
+
+sock_path = {sock_path!r}
+payload = base64.b64decode({payload_b64!r})
+idle_timeout = {timeout!r}
+max_total_timeout = {max_total_timeout!r}
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(5.0)
+sock.connect(sock_path)
+
+# Drain any stale buffered bytes briefly before sending our line.
+sock.setblocking(False)
+drain_deadline = time.monotonic() + 0.05
+while time.monotonic() < drain_deadline:
+    r, _, _ = select.select([sock], [], [], 0.01)
+    if not r:
+        break
+    try:
+        stale = sock.recv(4096)
+        if not stale:
+            break
+    except BlockingIOError:
+        break
+
+sock.setblocking(True)
+sock.settimeout(idle_timeout)
+sock.sendall(payload + b"\\r\\n")
+
+buf = bytearray()
+prompt = b"asm-llm> "
+now = time.monotonic()
+idle_deadline = now + idle_timeout
+total_deadline = now + max_total_timeout
+out = sys.stdout.buffer
+
+while True:
+    now = time.monotonic()
+    remaining_idle = idle_deadline - now
+    remaining_total = total_deadline - now
+    if remaining_idle <= 0:
+        raise TimeoutError(f"Timed out waiting for asm-llm> output (idle > {{idle_timeout}}s)")
+    if remaining_total <= 0:
+        raise TimeoutError(f"Timed out waiting for asm-llm> prompt (total > {{max_total_timeout}}s)")
+    sock.settimeout(min(remaining_idle, remaining_total, 1.0))
+    try:
+        chunk = sock.recv(4096)
+    except socket.timeout:
+        continue
+    if not chunk:
+        break
+    idle_deadline = time.monotonic() + idle_timeout
+    buf.extend(chunk)
+    out.write(chunk)
+    out.flush()
+    if buf.endswith(prompt) or b"\\n" + prompt in buf[-64:]:
+        break
+
+sock.close()
+""".lstrip()
+
+
+class BareMetalSerialTransport:
+    """Ephemeral SSH + UNIX socket transport to Proxmox VM serial0."""
+
+    def __init__(
+        self,
+        host: str = "10.0.1.63",
+        user: str = "root",
+        vmid: int = 250,
+        timeout: float = 120.0,
+        max_total_timeout: float = 1800.0,
+    ) -> None:
+        self.host = host
+        self.user = user
+        self.vmid = vmid
+        self.timeout = timeout
+        self.max_total_timeout = max_total_timeout
+
+    @property
+    def target(self) -> str:
+        return f"{self.user}@{self.host}"
+
+    def _ssh_base(self) -> list[str]:
+        return [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            self.target,
+        ]
+
+    def send_line(
+        self,
+        line: str,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> TurnResult:
+        """Send one command/prompt line and stream output until `asm-llm> ` returns."""
+        payload_b64 = base64.b64encode(line.encode("utf-8")).decode("ascii")
+        script = _build_remote_relay_script(
+            self.vmid, payload_b64, self.timeout, self.max_total_timeout
+        )
+
+        start = time.monotonic()
+        proc = subprocess.Popen(
+            self._ssh_base() + ["python3", "-u", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+
+        proc.stdin.write(script.encode("utf-8"))
+        proc.stdin.close()
+
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        raw_parts: list[str] = []
+        last_streamed = ""
+
+        try:
+            while True:
+                chunk = proc.stdout.read1(1024) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+                if not chunk:
+                    break
+                text_piece = decoder.decode(chunk, final=False)
+                if not text_piece:
+                    continue
+                raw_parts.append(text_piece)
+                if on_chunk is not None:
+                    current_raw = "".join(raw_parts)
+                    clean_so_far, _ = clean_serial_output(
+                        current_raw, line, streaming=True
+                    )
+                    if clean_so_far != last_streamed:
+                        last_streamed = clean_so_far
+                        on_chunk(clean_so_far)
+
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                raw_parts.append(tail)
+
+            stderr_bytes = proc.stderr.read()
+            returncode = proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
+
+        elapsed = time.monotonic() - start
+        raw_text = "".join(raw_parts)
+        if returncode != 0:
+            err = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"SSH serial relay failed (exit {returncode}): {err or 'unknown error'}")
+
+        answer, stats = clean_serial_output(raw_text, line)
+        if on_chunk is not None and answer != last_streamed:
+            on_chunk(answer)
+
+        return TurnResult(answer=answer, raw_text=raw_text, stats=stats, elapsed_s=elapsed)
+
+    def vm_status(self) -> str:
+        """Query `qm status <vmid>` on the Proxmox host."""
+        res = subprocess.run(
+            self._ssh_base() + ["qm", "status", str(self.vmid)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
+            raise RuntimeError(f"qm status {self.vmid} failed (exit {res.returncode}): {err}")
+        return res.stdout.strip()
+
+
+class MockTransport:
+    """In-memory mock transport for offline CLI development and unit testing."""
+
+    def __init__(
+        self,
+        host: str = "10.0.1.63",
+        user: str = "root",
+        vmid: int = 250,
+        chunk_delay: float = 0.0,
+        status_text: str = "status: running",
+    ) -> None:
+        self.host = host
+        self.user = user
+        self.vmid = vmid
+        self.chunk_delay = chunk_delay
+        self.status_text = status_text
+        self.sent_lines: list[str] = []
+        self.think_enabled: bool = False
+        self.temp: float = 0.0
+        self.topp: float = 0.95
+        self.seed: int = 42
+        self.ctx_used: int = 0
+        self.ctx_max: int = 2048
+        self.canned_responses: list[str] = []
+
+    def vm_status(self) -> str:
+        return self.status_text
+
+    def send_line(
+        self,
+        line: str,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> TurnResult:
+        self.sent_lines.append(line)
+        start = time.monotonic()
+
+        cmd = line.strip()
+        if cmd == "/think":
+            self.think_enabled = True
+            body = "[mode] think=1 (Qwen3 reasoning enabled)"
+            stats = None
+        elif cmd == "/nothink":
+            self.think_enabled = False
+            body = "[mode] think=0 (direct answer mode)"
+            stats = None
+        elif cmd in {"/clear", "/new", "/reset"}:
+            self.ctx_used = 0
+            body = f"[chat] history cleared (ctx=0/{self.ctx_max})"
+            stats = None
+        elif cmd == "/help":
+            body = "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)"
+            stats = None
+        elif cmd == "/halt":
+            body = "Powering off bare-metal VM..."
+            stats = None
+        elif cmd == "/temp" or cmd.startswith("/temp "):
+            arg = cmd[5:].strip()
+            if arg:
+                try:
+                    self.temp = max(0.0, float(arg))
+                except ValueError:
+                    pass
+            mode_lbl = "greedy" if self.temp <= 0.0 else "sampling"
+            body = f"[mode] temp={self.temp:.2f} topp={self.topp:.2f} seed={self.seed} ({mode_lbl})"
+            stats = None
+        elif cmd == "/topp" or cmd.startswith("/topp "):
+            arg = cmd[5:].strip()
+            if arg:
+                try:
+                    self.topp = min(1.0, max(0.01, float(arg)))
+                except ValueError:
+                    pass
+            mode_lbl = "greedy" if self.temp <= 0.0 else "sampling"
+            body = f"[mode] temp={self.temp:.2f} topp={self.topp:.2f} seed={self.seed} ({mode_lbl})"
+            stats = None
+        elif cmd == "/seed" or cmd.startswith("/seed "):
+            arg = cmd[5:].strip()
+            if arg.lower() in {"random", "rand"}:
+                self.seed = 987654321
+            elif arg.isdigit():
+                self.seed = max(1, int(arg))
+            mode_lbl = "greedy" if self.temp <= 0.0 else "sampling"
+            body = f"[mode] temp={self.temp:.2f} topp={self.topp:.2f} seed={self.seed} ({mode_lbl})"
+            stats = None
+        else:
+            if self.canned_responses:
+                body = self.canned_responses.pop(0)
+            elif cmd == "/bench":
+                body = (
+                    "A CPU cache is a small, fast memory close to the processor cores. "
+                    "It stores recently accessed data and instructions so the CPU avoids slow main RAM trips. "
+                    "Multi-level caches (L1, L2, L3) balance speed and capacity."
+                )
+            elif self.think_enabled:
+                echo_text = line.split(" User: ", 1)[-1]
+                body = (
+                    f"<think>Analyzing user prompt: {echo_text}</think>\n"
+                    f"**Mock response** for `{echo_text}` :rocket:"
+                )
+            else:
+                echo_text = line.split(" User: ", 1)[-1]
+                body = f"**Mock response** for `{echo_text}` :rocket:"
+
+            prefill_tok = max(4, len(line.split()) * 2)
+            decode_tok = max(8, len(body.split()) * 2)
+            self.ctx_used = min(self.ctx_max, self.ctx_used + prefill_tok + decode_tok)
+            stats = TurnStats(
+                prefill_tok=prefill_tok,
+                prefill_ms=120.50,
+                prefill_tps=round(prefill_tok / 0.1205, 2),
+                decode_tok=decode_tok,
+                decode_ms=1850.00,
+                decode_tps=11.89,
+                cores=6,
+                ctx_used=self.ctx_used,
+                ctx_max=self.ctx_max,
+            )
+
+        raw_chunks = [line + "\r\n"]
+        step = max(1, len(body) // 6)
+        for i in range(0, len(body), step):
+            raw_chunks.append(body[i : i + step])
+        if stats is not None:
+            raw_chunks.append(
+                f"\n[asm-llm-os] prefill: {stats.prefill_tok} tok in {stats.prefill_ms:.2f} ms ({stats.prefill_tps:.2f} tok/s)\n"
+                f"[asm-llm-os] decode : {stats.decode_tok} tok in {stats.decode_ms:.2f} ms ({stats.decode_tps:.2f} tok/s, cores={stats.cores}) ctx={stats.ctx_used}/{stats.ctx_max}\n"
+            )
+        raw_chunks.append("\nasm-llm> ")
+
+        accum = ""
+        for part in raw_chunks:
+            accum += part
+            if self.chunk_delay > 0:
+                time.sleep(self.chunk_delay)
+            if on_chunk is not None:
+                clean, _ = clean_serial_output(accum, line)
+                on_chunk(clean)
+
+        elapsed = time.monotonic() - start
+        answer, parsed_stats = clean_serial_output(accum, line)
+        return TurnResult(
+            answer=answer,
+            raw_text=accum,
+            stats=parsed_stats or stats,
+            elapsed_s=elapsed,
+        )

@@ -1,0 +1,602 @@
+"""Local tool-calling parser, primer, and sandboxed executor for `aios-cli`."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(slots=True)
+class ToolSpec:
+    """Metadata describing a local tool exposed to the bare-metal model."""
+
+    name: str
+    signature: str
+    description: str
+    mutating: bool
+
+
+@dataclass(slots=True)
+class ToolCall:
+    """Parsed tool invocation emitted by the model."""
+
+    name: str
+    arguments: dict[str, Any]
+    raw: str = ""
+
+
+@dataclass(slots=True)
+class ToolResult:
+    """Result returned by executing a local tool call."""
+
+    name: str
+    ok: bool
+    output: str
+    truncated: bool = False
+
+
+TOOL_SPECS: dict[str, ToolSpec] = {
+    "read_file": ToolSpec(
+        name="read_file",
+        signature="read_file(path, start_line=None, end_line=None)",
+        description="Read a UTF-8 text file (optionally 1-based line range).",
+        mutating=False,
+    ),
+    "write_file": ToolSpec(
+        name="write_file",
+        signature="write_file(path, content, append=False)",
+        description="Write or append UTF-8 text to a file (creates parent dirs).",
+        mutating=True,
+    ),
+    "list_dir": ToolSpec(
+        name="list_dir",
+        signature='list_dir(path=".")',
+        description="List files and subdirectories in a directory.",
+        mutating=False,
+    ),
+    "search_text": ToolSpec(
+        name="search_text",
+        signature="search_text(path, pattern)",
+        description="Count and show matching lines for a text/regex pattern in a file or directory.",
+        mutating=False,
+    ),
+    "powershell": ToolSpec(
+        name="powershell",
+        signature="powershell(command, timeout=15)",
+        description="Execute a PowerShell command in the working directory.",
+        mutating=True,
+    ),
+}
+
+_ARG_ALIASES: dict[str, str] = {
+    "cmd": "command",
+    "file_path": "path",
+    "file": "path",
+    "filepath": "path",
+    "text": "content",
+    "data": "content",
+    "query": "pattern",
+    "word": "pattern",
+    "needle": "pattern",
+    "keyword": "pattern",
+}
+
+_FENCE_BLOCK_RE = re.compile(
+    r"```(?:tool_call|json)?[ \t]*\r?\n?(.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+_SEARCH_SKIP_DIRS: frozenset[str] = frozenset({".git", ".venv", "__pycache__", "node_modules"})
+_MAX_SEARCH_FILE_BYTES: int = 2 * 1024 * 1024
+_MAX_SEARCH_PREVIEW_LINES: int = 25
+
+
+def build_tool_primer() -> str:
+    """Return a compact single-line tool primer without copyable placeholders."""
+    return (
+        "Local tools: read_file(path), write_file(path,content), list_dir(path), "
+        "search_text(path,pattern), powershell(command). "
+        'To call one, output <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
+        "(with the chosen name and arguments) and wait for <tool_response>."
+    )
+
+
+def truncate_utf8(
+    text: str,
+    max_bytes: int,
+    suffix: str = " ...[truncated]",
+) -> tuple[str, bool]:
+    """Truncate `text` safely at a UTF-8 character boundary within `max_bytes`."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    if max_bytes <= 0:
+        return "", True
+
+    suffix_bytes = suffix.encode("utf-8")
+    if len(suffix_bytes) >= max_bytes:
+        budget = max_bytes
+        use_suffix = ""
+    else:
+        budget = max_bytes - len(suffix_bytes)
+        use_suffix = suffix
+
+    cut = budget
+    while cut > 0:
+        try:
+            prefix = encoded[:cut].decode("utf-8")
+            return prefix + use_suffix, True
+        except UnicodeDecodeError:
+            cut -= 1
+    return use_suffix, True
+
+
+def _normalize_arguments(args: dict[str, Any]) -> dict[str, Any]:
+    """Normalize common LLM argument aliases into canonical parameter names."""
+    normalized: dict[str, Any] = {}
+    for key, value in args.items():
+        canonical = _ARG_ALIASES.get(key, key)
+        if canonical not in normalized or key == canonical:
+            normalized[canonical] = value
+    return normalized
+
+
+def _extract_call_from_obj(
+    obj: Any,
+    allowed_names: set[str],
+    raw: str,
+    *,
+    require_explicit_args: bool = False,
+) -> ToolCall | None:
+    """Validate and convert a decoded JSON object into a `ToolCall`."""
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name")
+    if not isinstance(name, str) or name not in allowed_names:
+        return None
+
+    raw_args: Any = None
+    has_args_key = False
+    for key in ("arguments", "args", "params"):
+        if key in obj:
+            raw_args = obj[key]
+            has_args_key = True
+            break
+
+    if has_args_key:
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                return None
+    else:
+        flat_args = {
+            k: v
+            for k, v in obj.items()
+            if k not in {"name", "tool", "function", "arguments", "args", "params"}
+        }
+        if require_explicit_args and not flat_args:
+            return None
+        raw_args = flat_args
+    if not isinstance(raw_args, dict):
+        return None
+
+    return ToolCall(name=name, arguments=_normalize_arguments(raw_args), raw=raw)
+
+
+def parse_tool_calls(
+    text: str,
+    allowed_names: set[str] | None = None,
+) -> list[ToolCall]:
+    """Parse tool calls from model output using tagged, fenced, and bare JSON strategies."""
+    if not text:
+        return []
+
+    allowed = allowed_names if allowed_names is not None else set(TOOL_SPECS.keys())
+    decoder = json.JSONDecoder()
+
+    # Primary: <tool_call> ... </tool_call> (or Qwen3 malformed '>' / EOF)
+    calls: list[ToolCall] = []
+    pos = 0
+    while True:
+        tag_idx = text.find("<tool_call>", pos)
+        if tag_idx == -1:
+            break
+        cursor = tag_idx + len("<tool_call>")
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if text[cursor:].startswith("```"):
+            nl = text.find("\n", cursor)
+            if nl != -1:
+                cursor = nl + 1
+            else:
+                cursor += 3
+                if text[cursor:].lower().startswith("json"):
+                    cursor += 4
+            while cursor < len(text) and text[cursor].isspace():
+                cursor += 1
+
+        try:
+            obj, end_idx = decoder.raw_decode(text, cursor)
+        except json.JSONDecodeError:
+            pos = tag_idx + len("<tool_call>")
+            continue
+
+        tail_idx = end_idx
+        close_tag = "</tool_call>"
+        close_pos = text.find(close_tag, end_idx)
+        if close_pos != -1 and text[end_idx:close_pos].strip("` \t\r\n") == "":
+            tail_idx = close_pos + len(close_tag)
+        else:
+            gt_pos = text.find(">", end_idx)
+            if gt_pos != -1 and text[end_idx:gt_pos].strip("` \t\r\n") == "":
+                tail_idx = gt_pos + 1
+
+        call = _extract_call_from_obj(
+            obj,
+            allowed,
+            text[tag_idx:tail_idx],
+            require_explicit_args=False,
+        )
+        if call is not None:
+            calls.append(call)
+        pos = tail_idx
+
+    if calls:
+        return calls
+
+    # Fallback 1: fenced ```tool_call / ```json blocks
+    for match in _FENCE_BLOCK_RE.finditer(text):
+        block = match.group(1).strip()
+        if not block:
+            continue
+        brace = block.find("{")
+        if brace == -1:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(block, brace)
+        except json.JSONDecodeError:
+            continue
+        call = _extract_call_from_obj(
+            obj,
+            allowed,
+            match.group(0),
+            require_explicit_args=True,
+        )
+        if call is not None:
+            calls.append(call)
+
+    if calls:
+        return calls
+
+    # Fallback 2: bare JSON objects with allowed "name" and dict arguments/args/params
+    pos = 0
+    while pos < len(text):
+        brace = text.find("{", pos)
+        if brace == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, brace)
+        except json.JSONDecodeError:
+            pos = brace + 1
+            continue
+        call = _extract_call_from_obj(
+            obj,
+            allowed,
+            text[brace:end_idx],
+            require_explicit_args=True,
+        )
+        if call is not None:
+            calls.append(call)
+            pos = end_idx
+        else:
+            pos = brace + 1
+
+    return calls
+
+
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    if value is None:
+        return default
+    return bool(value)
+
+
+def _coerce_optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
+
+
+class ToolExecutor:
+    """Execute local filesystem and PowerShell tools within a configurable `cwd`."""
+
+    def __init__(self, cwd: Path | None = None, max_result_bytes: int = 760) -> None:
+        self.cwd: Path = (cwd or Path.cwd()).resolve()
+        self.max_result_bytes = max_result_bytes
+
+    def resolve_path(self, path: str) -> Path:
+        """Resolve `path` relative to `self.cwd` if not absolute."""
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("Missing required 'path' argument")
+        candidate = Path(path.strip())
+        if not candidate.is_absolute():
+            candidate = self.cwd / candidate
+        return candidate.resolve()
+
+    def read_file(
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> ToolResult:
+        """Read a UTF-8 file (optionally sliced by 1-based line numbers)."""
+        target = self.resolve_path(path)
+        if not target.is_file():
+            return ToolResult(name="read_file", ok=False, output=f"File not found: {target}")
+
+        content = target.read_text(encoding="utf-8", errors="replace")
+        lines = content.splitlines()
+        start_idx = _coerce_optional_int(start_line)
+        end_idx = _coerce_optional_int(end_line)
+
+        if start_idx is not None or end_idx is not None:
+            s = max(1, start_idx if start_idx is not None else 1)
+            e = end_idx if end_idx is not None else len(lines)
+            if e < s:
+                selected: list[str] = []
+            else:
+                selected = [
+                    f"{line_no}: {line}"
+                    for line_no, line in enumerate(lines[s - 1 : e], start=s)
+                ]
+            body = "\n".join(selected)
+        else:
+            body = content
+
+        byte_size = len(content.encode("utf-8"))
+        header = f"[file={target.name} lines={len(lines)} bytes={byte_size}]"
+        payload = f"{header}\n{body}" if body else header
+        out, truncated = truncate_utf8(payload, self.max_result_bytes)
+        return ToolResult(name="read_file", ok=True, output=out, truncated=truncated)
+
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        append: bool = False,
+    ) -> ToolResult:
+        """Write or append UTF-8 `content` to `path`, creating parent directories."""
+        target = self.resolve_path(path)
+        if content is None:
+            raise ValueError("Missing required 'content' argument")
+        text = str(content)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        byte_count = len(text.encode("utf-8"))
+
+        if _coerce_bool(append, default=False):
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(text)
+        else:
+            target.write_text(text, encoding="utf-8")
+
+        return ToolResult(
+            name="write_file",
+            ok=True,
+            output=f"Wrote {byte_count} bytes to {target}",
+        )
+
+    def list_dir(self, path: str | None = ".") -> ToolResult:
+        """List sorted directory entries (`name/` for dirs, `name (N B)` for files)."""
+        dir_arg = path if isinstance(path, str) and path.strip() else "."
+        target = self.resolve_path(dir_arg)
+        if not target.is_dir():
+            return ToolResult(
+                name="list_dir",
+                ok=False,
+                output=f"Directory not found: {target}",
+            )
+
+        entries = sorted(target.iterdir(), key=lambda p: p.name.lower())
+        if not entries:
+            return ToolResult(name="list_dir", ok=True, output="(empty directory)")
+
+        formatted: list[str] = []
+        for entry in entries:
+            if entry.is_dir():
+                formatted.append(f"{entry.name}/")
+            else:
+                size = entry.stat().st_size
+                formatted.append(f"{entry.name} ({size} B)")
+
+        out, truncated = truncate_utf8("\n".join(formatted), self.max_result_bytes)
+        return ToolResult(name="list_dir", ok=True, output=out, truncated=truncated)
+
+    def search_text(self, path: str, pattern: str) -> ToolResult:
+        """Count and preview lines matching `pattern` in a file or directory."""
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError("Missing required 'pattern' argument")
+
+        path_arg = path if isinstance(path, str) and path.strip() else "."
+        target = self.resolve_path(path_arg)
+        if not target.exists():
+            return ToolResult(
+                name="search_text",
+                ok=False,
+                output=f"Path not found: {target}",
+            )
+
+        try:
+            rx = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            rx = re.compile(re.escape(pattern), re.IGNORECASE)
+
+        is_single_file = target.is_file()
+        if is_single_file:
+            files = [target]
+        elif target.is_dir():
+            files = []
+            for entry in sorted(target.rglob("*"), key=lambda p: p.as_posix().lower()):
+                if not entry.is_file():
+                    continue
+                if any(part in _SEARCH_SKIP_DIRS for part in entry.relative_to(target).parts):
+                    continue
+                try:
+                    if entry.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
+                files.append(entry)
+        else:
+            return ToolResult(
+                name="search_text",
+                ok=False,
+                output=f"Path not found: {target}",
+            )
+
+        total_matches = 0
+        matched_lines = 0
+        matched_files = 0
+        previews: list[str] = []
+
+        for file_path in files:
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            file_matched = False
+            rel_label = (
+                file_path.name
+                if is_single_file
+                else file_path.relative_to(target).as_posix()
+            )
+            for line_no, line in enumerate(content.splitlines(), start=1):
+                count = len(rx.findall(line))
+                if count > 0:
+                    total_matches += count
+                    matched_lines += 1
+                    file_matched = True
+                    if len(previews) < _MAX_SEARCH_PREVIEW_LINES:
+                        if is_single_file:
+                            previews.append(f"{line_no}: {line}")
+                        else:
+                            previews.append(f"{rel_label}: {line_no}: {line}")
+            if file_matched:
+                matched_files += 1
+
+        header = (
+            f"[search path={target.name} pattern={pattern!r} "
+            f"matches={total_matches} lines={matched_lines} files={matched_files}]"
+        )
+        body = "\n".join(previews) if previews else "(no matches)"
+        out, truncated = truncate_utf8(f"{header}\n{body}", self.max_result_bytes)
+        return ToolResult(name="search_text", ok=True, output=out, truncated=truncated)
+
+    def powershell(self, command: str, timeout: int = 15) -> ToolResult:
+        """Run a non-interactive PowerShell command in `self.cwd`."""
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("Missing required 'command' argument")
+
+        exe = shutil.which("pwsh") or shutil.which("powershell")
+        if exe is None:
+            return ToolResult(
+                name="powershell",
+                ok=False,
+                output="PowerShell executable ('pwsh' or 'powershell') not found",
+            )
+
+        timeout_val = _coerce_optional_int(timeout)
+        clamped = max(1, min(60, timeout_val if timeout_val is not None else 15))
+        wrapped = (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+            f"$OutputEncoding = [Console]::OutputEncoding; {command}"
+        )
+
+        try:
+            proc = subprocess.run(
+                [exe, "-NoProfile", "-NonInteractive", "-Command", wrapped],
+                cwd=self.cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=clamped,
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                name="powershell",
+                ok=False,
+                output=f"Command timed out after {clamped}s",
+            )
+
+        stdout = proc.stdout.strip()
+        stderr = proc.stderr.strip()
+        summary = f"exit_code={proc.returncode} | stdout={stdout} | stderr={stderr}"
+        out, truncated = truncate_utf8(summary, self.max_result_bytes)
+        return ToolResult(
+            name="powershell",
+            ok=proc.returncode == 0,
+            output=out,
+            truncated=truncated,
+        )
+
+    def execute(self, call: ToolCall) -> ToolResult:
+        """Dispatch a `ToolCall`, catching all exceptions into a `ToolResult`."""
+        args = call.arguments
+        try:
+            if call.name == "read_file":
+                return self.read_file(
+                    path=args.get("path", ""),
+                    start_line=args.get("start_line"),
+                    end_line=args.get("end_line"),
+                )
+            if call.name == "write_file":
+                return self.write_file(
+                    path=args.get("path", ""),
+                    content=args.get("content"),
+                    append=args.get("append", False),
+                )
+            if call.name == "list_dir":
+                return self.list_dir(path=args.get("path", "."))
+            if call.name == "search_text":
+                return self.search_text(
+                    path=args.get("path", "."),
+                    pattern=args.get("pattern", ""),
+                )
+            if call.name == "powershell":
+                return self.powershell(
+                    command=args.get("command", ""),
+                    timeout=args.get("timeout", 15),
+                )
+            return ToolResult(
+                name=call.name,
+                ok=False,
+                output=f"Unknown tool: {call.name}",
+            )
+        except Exception as exc:
+            return ToolResult(name=call.name, ok=False, output=f"Error: {exc}")
+
+
+def format_tool_result_for_model(result: ToolResult, max_bytes: int = 900) -> str:
+    """Format a `ToolResult` as a single `<tool_response>` line <= `max_bytes` UTF-8 bytes."""
+    normalized = (
+        result.output.replace("\r\n", " | ")
+        .replace("\r", " | ")
+        .replace("\n", " | ")
+    )
+    cleaned = "".join(ch for ch in normalized if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    status = "ok" if result.ok else "error"
+    prefix = f"<tool_response>[{result.name} {status}] "
+    close_tag = "</tool_response>"
+    budget = max(0, max_bytes - len(close_tag.encode("utf-8")))
+    head, _ = truncate_utf8(prefix + cleaned, budget)
+    return head + close_tag

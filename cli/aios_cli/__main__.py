@@ -1,0 +1,127 @@
+"""CLI entrypoint for `aios-cli`."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .app import AiosReplApp, configure_utf8_console
+from .transport import BareMetalSerialTransport, MockTransport
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="aios-cli",
+        description="Interactive terminal CLI for bare-metal LLM OS over Proxmox serial.",
+    )
+    parser.add_argument("--host", default="10.0.1.63", help="Proxmox host IP/hostname (default: 10.0.1.63)")
+    parser.add_argument("--user", default="root", help="SSH username (default: root)")
+    parser.add_argument("--vmid", type=int, default=250, help="Proxmox VM ID (default: 250)")
+    parser.add_argument("--once", default=None, help="Send a single prompt and exit")
+    parser.add_argument("--raw", action="store_true", help="Disable Markdown rendering and show raw output")
+    parser.add_argument(
+        "--no-auto-render",
+        action="store_true",
+        help="Disable automatic full Rich Markdown post-render after each reply",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Idle serial stall timeout in seconds (default: 120.0)",
+    )
+    parser.add_argument(
+        "--temp",
+        type=float,
+        default=None,
+        help="Initial sampling temperature (0.0 = greedy, e.g. 0.7 = varied)",
+    )
+    parser.add_argument(
+        "--topp",
+        type=float,
+        default=None,
+        help="Initial top-p nucleus threshold (default in OS: 0.95)",
+    )
+    parser.add_argument(
+        "--seed",
+        default=None,
+        help="Initial RNG seed (<uint64> or 'random')",
+    )
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
+    parser.add_argument("--install-font", action="store_true", help="Install Obel Mono font and exit")
+    parser.add_argument("--mock", action="store_true", help="Use offline mock transport instead of SSH")
+    parser.add_argument("--no-tools", action="store_true", help="Disable local tool calling")
+    parser.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help="Auto-approve mutating local tools (write_file, powershell)",
+    )
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        help="Working directory for local tools (default: current directory)",
+    )
+    parser.add_argument(
+        "--workflow",
+        choices=["on", "fast", "off"],
+        default="on",
+        help="Multi-round agentic workflow mode (default: on)",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=3,
+        help="Maximum workflow attempts per prompt (default: 3)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_utf8_console()
+    args = build_parser().parse_args(argv)
+
+    if args.install_font:
+        try:
+            from .font_setup import install_obel_mono  # type: ignore[import-not-found]
+        except ImportError:
+            print(
+                "font_setup module is not available yet; install Obel Mono manually.",
+                file=sys.stderr,
+            )
+            return 1
+        install_obel_mono()
+        return 0
+
+    transport = (
+        MockTransport(host=args.host, user=args.user, vmid=args.vmid)
+        if args.mock
+        else BareMetalSerialTransport(
+            host=args.host,
+            user=args.user,
+            vmid=args.vmid,
+            timeout=max(5.0, args.timeout),
+        )
+    )
+    app = AiosReplApp(
+        transport=transport,
+        raw_mode=args.raw,
+        no_color=args.no_color,
+        tools_enabled=not args.no_tools,
+        auto_approve=args.auto_approve,
+        cwd=Path(args.cwd) if args.cwd else None,
+        workflow_mode=args.workflow,
+        max_retries=max(1, args.max_retries),
+        auto_render=not args.no_auto_render,
+        init_temp=args.temp,
+        init_topp=args.topp,
+        init_seed=args.seed,
+    )
+
+    if args.once is not None:
+        return app.run_once(args.once)
+    return app.run_repl()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
