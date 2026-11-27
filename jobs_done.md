@@ -84,3 +84,5 @@
 20. **Živé přepínání vzorkování `/temp`, `/topp`, `/seed` (`llm.asm/02-baremetal-os/kernel.asm` + `aios-cli`)**:
     - Do bare-metal kernelu přidán `str_prefix_cmd` a živé REPL příkazy `/temp [float]` (`>= 0`), `/topp [float]` (`[0.01, 1.0]`) a `/seed [u64|random]` (přes `rdtsc`) bez nutnosti restartu VM; nasazeno do obou ISO (`asm-llm-30b-os.iso` i `asm-llm-os.iso`).
     - V `aios-cli` doplněny příkazy, `--temp`/`--topp`/`--seed` přepínače, zobrazení v `/status` a statusbaru (`T:...` při `temp > 0`), prošlo `49 passed` v `pytest cli/tests` a živě ověřeny rozdílné výstupy na VM `252` s `temp=0.7 topp=0.9 seed=random`.
+21. **GitHub fork [`fila73/llm.asm`](https://github.com/fila73/llm.asm) (`alesha-pro/llm.asm` @ `48feccbfd`)**:
+    - Vytvořen veřejný GitHub fork `https://github.com/fila73/llm.asm` nad upstream commitem `48feccbfd57cb669440f31ff64958d95bb8b848e` s čistým root layoutem na větvi `main` (zachovávajícím upstream historii + `cli/`, `docs/`, `aios*.ps1`, `README*.md`).
