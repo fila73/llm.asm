@@ -11,11 +11,19 @@ $VenvCli = Join-Path $PSScriptRoot "cli\.venv\Scripts\aios-cli.exe"
 $VenvPy = Join-Path $PSScriptRoot "cli\.venv\Scripts\python.exe"
 
 if (Test-Path $VenvCli) {
-    & $VenvCli @CliArgs
+    if ($CliArgs -and $CliArgs.Count -gt 0) {
+        & $VenvCli @CliArgs
+    } else {
+        & $VenvCli
+    }
     exit $LASTEXITCODE
 }
 elseif (Test-Path $VenvPy) {
-    & $VenvPy -m aios_cli @CliArgs
+    if ($CliArgs -and $CliArgs.Count -gt 0) {
+        & $VenvPy -m aios_cli @CliArgs
+    } else {
+        & $VenvPy -m aios_cli
+    }
     exit $LASTEXITCODE
 }
 else {

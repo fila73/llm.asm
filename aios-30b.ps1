@@ -4,5 +4,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-& (Join-Path $PSScriptRoot "aios.ps1") --vmid 252 @CliArgs
+$ForwardArgs = @("--vmid", "252")
+if ($CliArgs -and $CliArgs.Count -gt 0) {
+    $ForwardArgs += $CliArgs
+}
+& (Join-Path $PSScriptRoot "aios.ps1") @ForwardArgs
 exit $LASTEXITCODE
