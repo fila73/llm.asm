@@ -140,6 +140,9 @@ def test_extract_code_blocks() -> None:
     blocks = extract_code_blocks(md)
     assert blocks == [("python", "print('hi')"), ("", "raw line")]
 
+    truncated = "Intro:\n```python\ndef foo():\n    return 42"
+    assert extract_code_blocks(truncated) == [("python", "def foo():\n    return 42")]
+
 
 def test_prepare_serial_line_multiline_and_control_chars() -> None:
     line, was_multi, was_trunc = prepare_serial_line("line1\r\nline2\t\x07\x00line3")

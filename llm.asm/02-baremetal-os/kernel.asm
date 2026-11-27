@@ -99,7 +99,7 @@ kernel_main:
     ; Initialize default kernel options
     mov     byte [rel opt_prompt_buf], 0
     mov     dword [rel opt_has_prompt], 0
-    mov     qword [rel opt_max_tok], 128
+    mov     qword [rel opt_max_tok], 2048
     mov     qword [rel opt_ctx_len], 2048
     mov     qword [rel opt_req_threads], 0 ; 0 = all online SMP cores
     mov     dword [rel opt_think], 0

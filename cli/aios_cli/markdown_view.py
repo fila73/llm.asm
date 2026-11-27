@@ -12,7 +12,7 @@ from rich.text import Text
 from .transport import TurnStats
 
 _CLOSED_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
-_CODE_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
+_CODE_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)(?:```|\Z)", re.DOTALL)
 
 
 def split_think_and_answer(text: str) -> tuple[str, str, bool]:

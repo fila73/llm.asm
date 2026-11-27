@@ -67,3 +67,7 @@
     - Sestaveny a nasazeny aktualizované BIOS+UEFI ISO obrazy `asm-llm-30b-os.iso` (`20 MiB`) a `asm-llm-os.iso` (`634 MiB`) přes dočasný `CT 251` (`--purge`).
     - Na VM `252` (`ctx=40960`, `Boot: 2073.91 ms`) naměřeno snížení idle CPU z `~1188 %` na **`3.67 %` celkem (`0.31 %` na vCPU)** před i po inferenci, přitom živé generování zůstalo na plném výkonu (**`5.78 tok/s` prefill, `5.28 tok/s` decode**).
     - V `cli/aios_cli/app.py` doplněno zobrazení modelu podle VMID (`VM 252` = `Qwen3-30B-A3B MoE Q4_0`, `ctx 0/40960`).
+16. **Oprava limitu generovaných tokenů (`2048`) a `/copy code` pro neuzavřené bloky**:
+    - V `llm.asm/02-baremetal-os/kernel.asm` zvýšena výchozí hodnota `opt_max_tok` ze `128` na `2048` a nasazena do `asm-llm-30b-os.iso` (`ctx=40960 max_tokens=2048 think=0`).
+    - V `cli/aios_cli/markdown_view.py` rozšířen regex `_CODE_BLOCK_RE` (`(?:```|\Z)`), aby `/copy code` extrahovalo i případně oříznutý code blok; doplněn unit test v `cli/tests/test_cli.py` (`41 passed`).
+    - Živě ověřeno na VM `252`: kompletní Python skript pro Mandelbrotovu množinu (`547` decode tokenů při `5.27 tok/s`, `ctx=0/40960` po vyčištění).
