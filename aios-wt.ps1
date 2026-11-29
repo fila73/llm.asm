@@ -6,12 +6,24 @@ $TargetVmid = "252"
 $HasExplicitVmid = $false
 
 foreach ($arg in $args) {
-    if ($arg -in @("--250", "-250", "/250")) {
+    if ($arg -in @("--250", "-250", "/250", "--small")) {
         $TargetVmid = "250"
         continue
     }
-    if ($arg -in @("--252", "-252", "/252")) {
+    if ($arg -in @("--252", "-252", "/252", "--chat", "-chat", "/chat")) {
         $TargetVmid = "252"
+        continue
+    }
+    if ($arg -in @("--253", "-253", "/253", "--coder", "-coder", "/coder")) {
+        $TargetVmid = "253"
+        continue
+    }
+    if ($arg -in @("--254", "-254", "/254", "--next", "-next", "/next")) {
+        $TargetVmid = "254"
+        continue
+    }
+    if ($arg -in @("--255", "-255", "/255", "--superman", "-superman", "/superman")) {
+        $TargetVmid = "255"
         continue
     }
     if ($arg -eq "--vmid" -or $arg -like "--vmid=*") {

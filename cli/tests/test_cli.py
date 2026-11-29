@@ -262,7 +262,7 @@ def test_vm_defaults_banner_and_initial_ctx(tmp_path: Path) -> None:
     app252.console = Console(file=buf252, no_color=True, width=120)
     app252._print_banner()
     assert app252.ctx_max == 40960
-    assert "Qwen3-30B-A3B MoE Q4_0" in buf252.getvalue()
+    assert "Qwen3-30B-A3B-Instruct-2507" in buf252.getvalue()
     assert "ctx 0/40960" in app252._bottom_toolbar("").value
 
     t250 = MockTransport(vmid=250)
@@ -271,8 +271,21 @@ def test_vm_defaults_banner_and_initial_ctx(tmp_path: Path) -> None:
     app250.console = Console(file=buf250, no_color=True, width=120)
     app250._print_banner()
     assert app250.ctx_max == 2048
-    assert "Qwen3-0.6B Q8_0" in buf250.getvalue()
+    assert "Qwen3-0.6B" in buf250.getvalue()
     assert "ctx 0/2048" in app250._bottom_toolbar("").value
+
+    for vmid, expected_model in (
+        (253, "Qwen3-Coder-30B-A3B-Instruct"),
+        (254, "Qwen3-Next-80B-A3B-Instruct"),
+        (255, "Qwen3-235B-A22B-Instruct-2507"),
+    ):
+        tx = MockTransport(vmid=vmid)
+        bx = StringIO()
+        ax = AiosReplApp(transport=tx, no_color=True, history_path=tmp_path / f"h{vmid}")
+        ax.console = Console(file=bx, no_color=True, width=120)
+        ax._print_banner()
+        assert ax.ctx_max == 40960
+        assert expected_model in bx.getvalue()
 
 
 def test_append_only_stream_renderer_think_code_and_chunks() -> None:
@@ -656,6 +669,22 @@ def test_aios_wt_cmd_and_ps1_vmid_routing() -> None:
         payload = run_cmd([flag])
         assert payload["args"] == ["--vmid", "250"]
 
+    for flag in ("--252", "-252", "/252", "--chat"):
+        payload = run_cmd([flag])
+        assert payload["args"] == ["--vmid", "252"]
+
+    for flag in ("--253", "-253", "/253", "--coder"):
+        payload = run_cmd([flag])
+        assert payload["args"] == ["--vmid", "253"]
+
+    for flag in ("--254", "-254", "/254", "--next"):
+        payload = run_cmd([flag])
+        assert payload["args"] == ["--vmid", "254"]
+
+    for flag in ("--255", "-255", "/255", "--superman"):
+        payload = run_cmd([flag])
+        assert payload["args"] == ["--vmid", "255"]
+
     quoted_payload = run_cmd(["--250", "--once", "hello world"])
     assert quoted_payload["args"] == ["--vmid", "250", "--once", "hello world"]
 
@@ -667,6 +696,9 @@ def test_aios_wt_cmd_and_ps1_vmid_routing() -> None:
         for cli_args, expected in (
             ([], ["--vmid", "252"]),
             (["--250"], ["--vmid", "250"]),
+            (["--coder"], ["--vmid", "253"]),
+            (["--next"], ["--vmid", "254"]),
+            (["--superman"], ["--vmid", "255"]),
         ):
             res = subprocess.run(
                 [ps51, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_launcher), *cli_args],
@@ -678,4 +710,223 @@ def test_aios_wt_cmd_and_ps1_vmid_routing() -> None:
             )
             payload = json.loads(res.stdout.strip().splitlines()[-1])
             assert payload["args"] == expected
+
+
+def test_vm_registry_and_resolve_vm_target() -> None:
+    from aios_cli.vm_registry import (
+        DEFAULT_SYSTEM_PROMPT,
+        VM_REGISTRY,
+        list_vm_profiles,
+        resolve_vm_target,
+    )
+
+    assert len(DEFAULT_SYSTEM_PROMPT.encode("utf-8")) < 300
+    assert set(VM_REGISTRY.keys()) == {250, 252, 253, 254, 255}
+    assert [p.vmid for p in list_vm_profiles()] == [250, 252, 253, 254, 255]
+
+    assert resolve_vm_target(253).name == "asm-llm-30b-coder"
+    assert resolve_vm_target("CODER").vmid == 253
+    assert resolve_vm_target("@next").vmid == 254
+    assert resolve_vm_target("superman").vmid == 255
+    assert resolve_vm_target("235b").vmid == 255
+    assert resolve_vm_target("chat").vmid == 252
+    assert resolve_vm_target("small").vmid == 250
+
+    with pytest.raises(ValueError):
+        resolve_vm_target("unknown-vm")
+    with pytest.raises(ValueError):
+        resolve_vm_target("")
+
+
+def test_system_prompt_flags_repl_clear_and_vm_switch(tmp_path: Path) -> None:
+    from aios_cli.__main__ import build_parser, main
+    from aios_cli.vm_registry import DEFAULT_SYSTEM_PROMPT
+
+    parser = build_parser()
+    args_default = parser.parse_args(["--mock"])
+    assert args_default.system == DEFAULT_SYSTEM_PROMPT
+    assert args_default.no_system is False
+    assert args_default.no_coop is False
+    assert args_default.mode is None
+
+    args_custom = parser.parse_args(["--mock", "--system", "Be brief.", "--no-coop", "--mode", "trio"])
+    assert args_custom.system == "Be brief."
+    assert args_custom.no_coop is True
+    assert args_custom.mode == "trio"
+
+    assert main(["--mock", "--vmid", "252", "--once", "ahoj"]) == 0
+    assert main(["--mock", "--vmid", "252", "--no-system", "--once", "ahoj"]) == 0
+
+    transport = MockTransport(vmid=252)
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=transport,
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+        system_prompt=DEFAULT_SYSTEM_PROMPT,
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=120)
+
+    assert app.run_once("ahoj") == 0
+    assert transport.sent_lines[0] == f"/system {DEFAULT_SYSTEM_PROMPT}"
+    assert transport.sent_lines[1] == "ahoj"
+
+    # /clear re-syncs active system prompt
+    assert app.handle_input("/clear") is True
+    assert transport.sent_lines[-2] == "/clear"
+    assert transport.sent_lines[-1] == f"/system {DEFAULT_SYSTEM_PROMPT}"
+
+    # /system custom, /system off, /system default, and /vm switch auto-sync
+    assert app.handle_input("/system Odpovídej česky.") is True
+    assert transport.sent_lines[-1] == "/system Odpovídej česky."
+    assert app.handle_input("/system") is True
+    assert "Odpovídej česky." in out_buf.getvalue()
+
+    assert app.handle_input("/vm coder") is True
+    assert app.transport.vmid == 253
+    assert app.transport.sent_lines[-1] == "/system Odpovídej česky."
+
+    assert app.handle_input("/system off") is True
+    assert app.transport.sent_lines[-1] == "/system off"
+    assert app.handle_input("/system default") is True
+    assert app.transport.sent_lines[-1] == f"/system {DEFAULT_SYSTEM_PROMPT}"
+
+
+def test_vm_switching_peer_queries_delegate_and_review(tmp_path: Path) -> None:
+    from aios_cli.transport import MockProxmoxController
+
+    proxmox = MockProxmoxController()
+    transport = MockTransport(vmid=252, proxmox=proxmox)
+    coder_peer = transport.clone_for_vm(253)
+    coder_peer.canned_responses = [
+        "```python\ndef qs(a):\n    return a\n```",
+        "Delegated answer",
+        "Injected answer",
+    ]
+    next_peer = transport.clone_for_vm(254)
+    next_peer.canned_responses = ["Looks good, watch recursion depth."]
+
+    out_buf = StringIO()
+    app = AiosReplApp(
+        transport=transport,
+        no_color=True,
+        history_path=tmp_path / "hist",
+        tools_enabled=False,
+        proxmox=proxmox,
+    )
+    app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=140)
+
+    assert app.handle_input("/vm list") is True
+    listed = out_buf.getvalue()
+    assert "253" in listed
+    assert "Qwen3-Coder-30B-A3B-Instruct" in listed
+
+    # One-shot @coder does not permanently switch active VM (stays 252)
+    assert app.handle_input("@coder Napiš quicksort") is True
+    assert app.transport.vmid == 252
+    assert "[VM 253 · Qwen3-Coder-30B-A3B-Instruct]" in out_buf.getvalue()
+    assert coder_peer.sent_lines[-1] == "Napiš quicksort"
+
+    # /review defaults to next (254) and sends extracted code block
+    assert app.handle_input("/review") is True
+    assert "[VM 254 · Qwen3-Next-80B-A3B-Instruct]" in out_buf.getvalue()
+    assert "def qs(a):" in next_peer.sent_lines[-1]
+
+    # /delegate and /delegate!
+    assert app.handle_input("/delegate coder Write helper") is True
+    assert coder_peer.sent_lines[-1] == "Write helper"
+    sent_252_before = len(transport.sent_lines)
+    assert app.handle_input("/delegate! coder Return JSON") is True
+    assert len(transport.sent_lines) == sent_252_before + 1
+    assert "<tool_response>[ask_vm ok]" in transport.sent_lines[-1]
+    assert "Injected answer" in transport.sent_lines[-1]
+
+    # /vm switches active VM; invalid target stays safe
+    assert app.handle_input("/vm nonexistent") is True
+    assert "Neznámá VM" in out_buf.getvalue()
+    assert app.handle_input("/vm next") is True
+    assert app.transport.vmid == 254
+    assert app.ctx_max == 40960
+
+
+def test_proxmox_parsers_and_mode_switching(tmp_path: Path) -> None:
+    from aios_cli.transport import MockProxmoxController, parse_free_mem_gb, parse_qm_list
+
+    qm_sample = (
+        "      VMID NAME                 STATUS     MEM(MB)    BOOTDISK(GB) PID\n"
+        "       250 asm-llm-os           stopped    2048               0.00 0\n"
+        "       252 asm-llm-30b-instruct running    8192               0.00 1001\n"
+        "       253 asm-llm-30b-coder    running    8192               0.00 1002\n"
+        "       254 asm-llm-next-80b     stopped    8192               0.00 0\n"
+    )
+    parsed_vms = parse_qm_list(qm_sample)
+    assert parsed_vms[252]["status"] == "running"
+    assert parsed_vms[250]["mem_mb"] == 2048
+    assert 255 not in parsed_vms
+
+    free_sample = (
+        "               total        used        free      shared  buff/cache   available\n"
+        "Mem:          257680       12345      240000          12        5335      243500\n"
+        "Swap:           8191           0        8191\n"
+    )
+    assert parse_free_mem_gb(free_sample) == round(243500 / 1024.0, 2)
+
+    # Missing 255 gives deploy instructions
+    proxmox_no_255 = MockProxmoxController(vms=parsed_vms, free_mem_gb=190.5)
+    buf1 = StringIO()
+    app1 = AiosReplApp(
+        transport=MockTransport(vmid=252, proxmox=proxmox_no_255),
+        no_color=True,
+        history_path=tmp_path / "h1",
+        proxmox=proxmox_no_255,
+    )
+    app1.console = Console(file=buf1, force_terminal=False, no_color=True, width=140)
+    assert app1.handle_input("/mode status") is True
+    assert "190.5 GiB" in buf1.getvalue()
+    assert app1.switch_mode("superman") is False
+    assert "scripts/deploy_superman_235b.sh" in buf1.getvalue()
+
+    # Present 255 switches cleanly between superman and trio
+    proxmox_full = MockProxmoxController(free_mem_gb=200.0)
+    proxmox_full.vms[253]["status"] = "running"
+    buf2 = StringIO()
+    app2 = AiosReplApp(
+        transport=MockTransport(vmid=252, proxmox=proxmox_full),
+        no_color=True,
+        history_path=tmp_path / "h2",
+        proxmox=proxmox_full,
+    )
+    app2.console = Console(file=buf2, force_terminal=False, no_color=True, width=140)
+
+    assert app2.handle_input("/mode superman") is True
+    assert app2.transport.vmid == 255
+    assert proxmox_full.vms[252]["status"] == "stopped"
+    assert proxmox_full.vms[253]["status"] == "stopped"
+    assert proxmox_full.vms[255]["status"] == "running"
+
+    assert app2.handle_input("/mode trio") is True
+    assert app2.transport.vmid == 252
+    assert proxmox_full.vms[255]["status"] == "stopped"
+    assert proxmox_full.vms[252]["status"] == "running"
+    assert proxmox_full.vms[253]["status"] == "running"
+    assert proxmox_full.vms[254]["status"] == "running"
+
+
+def test_deploy_superman_script_present_and_lf() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "deploy_superman_235b.sh"
+    assert script_path.is_file()
+    raw = script_path.read_bytes()
+    assert b"\r\n" not in raw
+    text = raw.decode("utf-8")
+    assert "Qwen/Qwen3-235B-A22B-Instruct-2507" in text
+    assert "jedna/jedna" in text
+    assert "/mnt/aios-superman" in text
+    assert "--workers" in text
+    assert "2097152" in text
+    assert "40960" in text
+    assert "255" in text
+    assert "0x400000000" in text
+    assert "asm-llm-30b-os.iso" in text
 

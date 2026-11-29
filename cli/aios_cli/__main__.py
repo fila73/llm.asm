@@ -7,7 +7,13 @@ import sys
 from pathlib import Path
 
 from .app import AiosReplApp, configure_utf8_console
-from .transport import BareMetalSerialTransport, MockTransport
+from .transport import (
+    BareMetalSerialTransport,
+    MockProxmoxController,
+    MockTransport,
+    ProxmoxController,
+)
+from .vm_registry import DEFAULT_SYSTEM_PROMPT
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -74,6 +80,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Maximum workflow attempts per prompt (default: 3)",
     )
+    parser.add_argument(
+        "--system",
+        default=DEFAULT_SYSTEM_PROMPT,
+        help="Initial system prompt synced to the active VM",
+    )
+    parser.add_argument(
+        "--no-system",
+        action="store_true",
+        help="Disable system prompt (/system off)",
+    )
+    parser.add_argument(
+        "--no-coop",
+        action="store_true",
+        help="Disable inter-VM cooperation (ask_vm / ask_coder)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["trio", "superman"],
+        default=None,
+        help="Switch Proxmox VM group mode on startup (trio or superman)",
+    )
     return parser
 
 
@@ -93,8 +120,13 @@ def main(argv: list[str] | None = None) -> int:
         install_obel_mono()
         return 0
 
+    proxmox = (
+        MockProxmoxController(host=args.host, user=args.user)
+        if args.mock
+        else ProxmoxController(host=args.host, user=args.user)
+    )
     transport = (
-        MockTransport(host=args.host, user=args.user, vmid=args.vmid)
+        MockTransport(host=args.host, user=args.user, vmid=args.vmid, proxmox=proxmox)
         if args.mock
         else BareMetalSerialTransport(
             host=args.host,
@@ -103,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=max(5.0, args.timeout),
         )
     )
+    system_prompt = "" if args.no_system else args.system
     app = AiosReplApp(
         transport=transport,
         raw_mode=args.raw,
@@ -116,7 +149,18 @@ def main(argv: list[str] | None = None) -> int:
         init_temp=args.temp,
         init_topp=args.topp,
         init_seed=args.seed,
+        system_prompt=system_prompt,
+        coop_enabled=not args.no_coop,
+        proxmox=proxmox,
     )
+
+    if args.mode:
+        try:
+            if not app.switch_mode(args.mode):
+                return 1
+        except Exception as exc:
+            app.console.print(f"[red]Chyba přepnutí režimu '{args.mode}': {exc}[/red]")
+            return 1
 
     if args.once is not None:
         return app.run_once(args.once)

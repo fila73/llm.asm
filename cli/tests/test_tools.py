@@ -26,7 +26,12 @@ def test_build_tool_primer_fits_serial_budget() -> None:
     assert len(primer.encode("utf-8")) <= 315
     assert "<tool_call>" in primer
     assert "search_text(path,pattern)" in primer
+    assert "ask_vm(target,prompt)" in primer
     assert '"TOOL"' not in primer
+
+    no_coop_primer = build_tool_primer(include_coop=False)
+    assert "ask_vm" not in no_coop_primer
+    assert len(no_coop_primer.encode("utf-8")) <= 315
 
 
 def test_parse_tool_calls_standard_and_qwen_malformed() -> None:
@@ -353,3 +358,55 @@ def test_cli_parser_tool_flags() -> None:
     assert args.no_tools is True
     assert args.auto_approve is True
     assert args.cwd == "C:/temp"
+
+
+def test_ask_vm_and_ask_coder_tools_and_coop_toggle(tmp_path: Path) -> None:
+    seen_calls: list[tuple[str, str]] = []
+
+    def _peer(target: str, prompt: str) -> str:
+        seen_calls.append((target, prompt))
+        return f"peer[{target}]: {prompt}"
+
+    executor = ToolExecutor(cwd=tmp_path, peer_query_fn=_peer)
+    r1 = executor.execute(ToolCall(name="ask_vm", arguments={"target": "next", "prompt": "check arch"}))
+    assert r1.ok is True
+    assert r1.output == "peer[next]: check arch"
+
+    r2 = executor.execute(ToolCall(name="ask_coder", arguments={"question": "write fn"}))
+    assert r2.ok is True
+    assert r2.output == "peer[coder]: write fn"
+    assert seen_calls == [("next", "check arch"), ("coder", "write fn")]
+
+    parsed_alias = parse_tool_calls('<tool_call>{"name":"ask_vm","arguments":{"vm":"next","task":"audit"}}</tool_call>')
+    assert len(parsed_alias) == 1
+    assert parsed_alias[0].arguments == {"target": "next", "prompt": "audit"}
+
+    no_peer_exec = ToolExecutor(cwd=tmp_path)
+    r3 = no_peer_exec.execute(ToolCall(name="ask_vm", arguments={"target": "coder", "prompt": "hi"}))
+    assert r3.ok is False
+
+    # End-to-end tool loop in AiosReplApp
+    app, transport, buf = _make_test_app(tmp_path)
+    coder_peer = transport.clone_for_vm(253)
+    coder_peer.canned_responses = ["def fib(n): return n"]
+    transport.canned_responses = [
+        '<tool_call>{"name":"ask_vm","arguments":{"target":"coder","prompt":"fib in python"}}</tool_call>',
+        "Coder says: def fib(n): return n",
+    ]
+    res = app.send_and_render("Ask coder for fib")
+    assert res is not None
+    assert "def fib(n): return n" in res.answer
+    assert coder_peer.sent_lines[-1] == "fib in python"
+    assert "<tool_response>[ask_vm ok] def fib(n): return n</tool_response>" == transport.sent_lines[1]
+
+    # /coop off prevents ask_vm tool calls from being parsed/executed
+    assert app.handle_input("/coop off") is True
+    assert "vypnuta" in buf.getvalue()
+    assert app.handle_input("/coop status") is True
+    assert "Coop: OFF" in buf.getvalue()
+    transport.canned_responses = [
+        '<tool_call>{"name":"ask_coder","arguments":{"prompt":"should not run"}}</tool_call>'
+    ]
+    before_coder = len(coder_peer.sent_lines)
+    app.send_and_render("try coop off")
+    assert len(coder_peer.sent_lines) == before_coder

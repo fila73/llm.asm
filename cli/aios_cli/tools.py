@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 @dataclass(slots=True)
@@ -71,6 +71,18 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         description="Execute a PowerShell command in the working directory.",
         mutating=True,
     ),
+    "ask_vm": ToolSpec(
+        name="ask_vm",
+        signature="ask_vm(target, prompt)",
+        description="Query a peer AIOS VM (coder, chat, next, superman) for a sub-task.",
+        mutating=False,
+    ),
+    "ask_coder": ToolSpec(
+        name="ask_coder",
+        signature="ask_coder(prompt)",
+        description="Shortcut for ask_vm('coder', prompt).",
+        mutating=False,
+    ),
 }
 
 _ARG_ALIASES: dict[str, str] = {
@@ -84,6 +96,11 @@ _ARG_ALIASES: dict[str, str] = {
     "word": "pattern",
     "needle": "pattern",
     "keyword": "pattern",
+    "vm": "target",
+    "peer": "target",
+    "question": "prompt",
+    "task": "prompt",
+    "message": "prompt",
 }
 
 _FENCE_BLOCK_RE = re.compile(
@@ -97,13 +114,14 @@ _MAX_SEARCH_FILE_BYTES: int = 2 * 1024 * 1024
 _MAX_SEARCH_PREVIEW_LINES: int = 25
 
 
-def build_tool_primer() -> str:
+def build_tool_primer(include_coop: bool = True) -> str:
     """Return a compact single-line tool primer without copyable placeholders."""
+    coop_part = ", ask_vm(target,prompt) [coder|chat|next|superman]" if include_coop else ""
     return (
         "Local tools: read_file(path), write_file(path,content), list_dir(path), "
-        "search_text(path,pattern), powershell(command). "
-        'To call one, output <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
-        "(with the chosen name and arguments) and wait for <tool_response>."
+        f"search_text(path,pattern), powershell(command){coop_part}. "
+        'Call: <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
+        "then wait for <tool_response>."
     )
 
 
@@ -318,11 +336,17 @@ def _coerce_optional_int(value: Any) -> int | None:
 
 
 class ToolExecutor:
-    """Execute local filesystem and PowerShell tools within a configurable `cwd`."""
+    """Execute local filesystem, PowerShell, and peer-VM tools within a configurable `cwd`."""
 
-    def __init__(self, cwd: Path | None = None, max_result_bytes: int = 760) -> None:
+    def __init__(
+        self,
+        cwd: Path | None = None,
+        max_result_bytes: int = 760,
+        peer_query_fn: Callable[[str, str], str] | None = None,
+    ) -> None:
         self.cwd: Path = (cwd or Path.cwd()).resolve()
         self.max_result_bytes = max_result_bytes
+        self.peer_query_fn = peer_query_fn
 
     def resolve_path(self, path: str) -> Path:
         """Resolve `path` relative to `self.cwd` if not absolute."""
@@ -549,9 +573,35 @@ class ToolExecutor:
             truncated=truncated,
         )
 
+    def ask_vm(self, target: str, prompt: str) -> ToolResult:
+        """Ask a peer AIOS VM (`target`) a sub-question via `peer_query_fn`."""
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("Missing required 'target' argument")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Missing required 'prompt' argument")
+        if self.peer_query_fn is None:
+            return ToolResult(
+                name="ask_vm",
+                ok=False,
+                output="Peer VM cooperation is disabled or unavailable",
+            )
+        reply = self.peer_query_fn(target.strip(), prompt.strip())
+        out, truncated = truncate_utf8(str(reply), self.max_result_bytes)
+        return ToolResult(name="ask_vm", ok=True, output=out, truncated=truncated)
+
+    def ask_coder(self, prompt: str) -> ToolResult:
+        """Shortcut for `ask_vm('coder', prompt)`."""
+        res = self.ask_vm(target="coder", prompt=prompt)
+        return ToolResult(
+            name="ask_coder",
+            ok=res.ok,
+            output=res.output,
+            truncated=res.truncated,
+        )
+
     def execute(self, call: ToolCall) -> ToolResult:
         """Dispatch a `ToolCall`, catching all exceptions into a `ToolResult`."""
-        args = call.arguments
+        args = _normalize_arguments(call.arguments)
         try:
             if call.name == "read_file":
                 return self.read_file(
@@ -577,6 +627,13 @@ class ToolExecutor:
                     command=args.get("command", ""),
                     timeout=args.get("timeout", 15),
                 )
+            if call.name == "ask_vm":
+                return self.ask_vm(
+                    target=args.get("target", ""),
+                    prompt=args.get("prompt", ""),
+                )
+            if call.name == "ask_coder":
+                return self.ask_coder(prompt=args.get("prompt", ""))
             return ToolResult(
                 name=call.name,
                 ok=False,

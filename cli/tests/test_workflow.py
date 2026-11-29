@@ -439,3 +439,24 @@ def test_workflow_auto_clear_scales_with_large_ctx_max(tmp_path: Path) -> None:
     res2 = app2.send_and_render("Search data.txt for abc")
     assert res2 is not None
     assert "/clear" in transport2.sent_lines
+
+
+def test_workflow_delegation_intent_without_false_positives(tmp_path: Path) -> None:
+    h_coop = detect_task_hints("Zeptej se coder jak napsat quicksort", tmp_path)
+    assert h_coop.needs_tool is True
+    assert h_coop.target_tool == "ask_vm"
+    assert "ask_vm" in h_coop.suggested_tool_hint
+
+    h_disabled = detect_task_hints("Zeptej se coder jak napsat quicksort", tmp_path, coop_enabled=False)
+    assert h_disabled.needs_tool is False
+
+    h_normal_code = detect_task_hints("Napiš quicksort v Pythonu", tmp_path)
+    assert h_normal_code.needs_tool is False
+
+    retry_ask = build_retry_prompt(
+        "Zeptej se coder na quicksort",
+        "missing required tool call",
+        h_coop,
+        2,
+    )
+    assert "Call ask_vm now" in retry_ask

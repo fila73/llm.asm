@@ -45,10 +45,20 @@ from .tools import (
 )
 from .transport import (
     BareMetalSerialTransport,
+    MockProxmoxController,
+    MockTransport,
+    ProxmoxController,
+    ProxmoxControllerProtocol,
     SerialTransport,
     TurnResult,
     TurnStats,
     prepare_serial_line,
+)
+from .vm_registry import (
+    DEFAULT_SYSTEM_PROMPT,
+    get_vm_profile,
+    list_vm_profiles,
+    resolve_vm_target,
 )
 from .workflow import (
     build_llm_sanity_prompt,
@@ -66,6 +76,12 @@ LOCAL_COMMANDS: dict[str, str] = {
     "/file": "Načte lokální soubor jako prompt (/file <cesta>)",
     "/tools": "Ovládání lokálních nástrojů (/tools [on|off|auto|ask|list])",
     "/workflow": "Ovládání multi-round workflow (/workflow [on|fast|off|status])",
+    "/system": "Nastaví nebo zobrazí system prompt (/system [text|default|off])",
+    "/vm": "Zobrazí registrované VM nebo přepne aktivní VM (/vm [id|alias|list])",
+    "/coop": "Zapne/vypne inter-VM spolupráci (/coop [on|off|status])",
+    "/delegate": "Pošle úkol jiné VM (/delegate <target> <úkol>, /delegate! vloží výsledek)",
+    "/review": "Pošle poslední odpověď/kód ke kontrole jiné VM (/review [target])",
+    "/mode": "Přepne skupinu VM na Proxmoxu (/mode [status|trio|superman])",
     "/cwd": "Zobrazí nebo změní pracovní adresář nástrojů (/cwd [cesta])",
     "/ps": "Spustí PowerShell (/ps <cmd>, /ps! <cmd> pošle výsledek modelu)",
     "/read": "Načte a zobrazí lokální soubor v panelu (/read <cesta>)",
@@ -108,11 +124,6 @@ _REMOTE_OS_COMMANDS: set[str] = {
 }
 
 _SAMPLING_MODE_RE = re.compile(r"\[mode\]\s+temp=([0-9.]+)\s+topp=([0-9.]+)\s+seed=(\d+)")
-
-VM_DEFAULTS: dict[int, tuple[str, int]] = {
-    250: ("Qwen3-0.6B Q8_0", 2048),
-    252: ("Qwen3-30B-A3B MoE Q4_0", 40960),
-}
 
 _EMOJI_TOKEN_RE = re.compile(r":([a-z0-9_+-]*)$")
 
@@ -193,6 +204,20 @@ class SlashAndEmojiCompleter(Completer):
                     )
             return
 
+        if text.startswith("@") and " " not in text and "\n" not in text:
+            prefix = text[1:].lower()
+            for profile in list_vm_profiles():
+                primary_alias = profile.aliases[1] if len(profile.aliases) > 1 else str(profile.vmid)
+                if primary_alias.startswith(prefix) or str(profile.vmid).startswith(prefix):
+                    token = f"@{primary_alias}"
+                    yield Completion(
+                        token,
+                        start_position=-len(text),
+                        display=token,
+                        display_meta=f"VM {profile.vmid} · {profile.model} ({profile.role})",
+                    )
+            return
+
         match = _EMOJI_TOKEN_RE.search(text)
         if match:
             query = match.group(1).lower()
@@ -268,16 +293,34 @@ class AiosReplApp:
         init_temp: float | None = None,
         init_topp: float | None = None,
         init_seed: str | None = None,
+        system_prompt: str | None = None,
+        coop_enabled: bool = True,
+        proxmox: ProxmoxControllerProtocol | None = None,
     ) -> None:
         if workflow_mode not in {"on", "fast", "off"}:
             raise ValueError(f"Invalid workflow_mode: {workflow_mode!r}")
         self.transport: SerialTransport = transport or BareMetalSerialTransport()
         self.raw_mode = raw_mode
         self.auto_render = auto_render
-        model_label, default_ctx_max = VM_DEFAULTS.get(
-            transport.vmid, ("Bare-Metal LLM", 2048)
-        )
-        self.model_label = model_label
+        self.coop_enabled = coop_enabled
+        self.system_prompt: str | None = system_prompt
+        self._system_synced_vmids: set[int] = set()
+        if proxmox is not None:
+            self.proxmox: ProxmoxControllerProtocol = proxmox
+        elif isinstance(self.transport, MockTransport):
+            self.proxmox = self.transport.proxmox or MockProxmoxController(
+                host=self.transport.host,
+                user=self.transport.user,
+            )
+        else:
+            self.proxmox = ProxmoxController(
+                host=self.transport.host,
+                user=self.transport.user,
+            )
+        self.model_label = "Bare-Metal LLM"
+        self.ctx_used = 0
+        self.ctx_max = 2048
+        self._sync_profile_metadata()
         self.think_mode = False
         self.temp = 0.0
         self.topp = 0.95
@@ -290,8 +333,6 @@ class AiosReplApp:
         if init_seed is not None:
             self._pending_sampling_cmds.append(f"/seed {init_seed}")
         self.submit_with_enter_ref = [True]
-        self.ctx_used = 0
-        self.ctx_max = default_ctx_max
         self.vm_status_str = "unknown"
         self.last_prompt: str | None = None
         self.last_think: str = ""
@@ -306,9 +347,158 @@ class AiosReplApp:
         self.max_tool_steps = max_tool_steps
         self.workflow_mode = workflow_mode
         self.max_retries = max(1, max_retries)
-        self.tool_executor = ToolExecutor(cwd=cwd)
+        self.tool_executor = ToolExecutor(cwd=cwd, peer_query_fn=self._tool_peer_query)
         self.tools_primed = False
         self.console = Console(no_color=no_color, highlight=not no_color)
+
+    def _sync_profile_metadata(self) -> None:
+        profile = get_vm_profile(self.transport.vmid)
+        if profile is not None:
+            self.model_label = profile.model
+            self.ctx_max = profile.ctx_max
+        else:
+            self.model_label = f"Bare-Metal VM {self.transport.vmid}"
+            self.ctx_max = 40960 if self.transport.vmid >= 252 else 2048
+
+    def _clone_transport_for_vm(self, vmid: int) -> SerialTransport:
+        if hasattr(self.transport, "clone_for_vm"):
+            return self.transport.clone_for_vm(vmid)
+        return BareMetalSerialTransport(
+            host=self.transport.host,
+            user=self.transport.user,
+            vmid=vmid,
+        )
+
+    def _ensure_system_prompt_synced(
+        self,
+        transport: SerialTransport | None = None,
+        *,
+        force: bool = False,
+        warn_on_error: bool = False,
+    ) -> None:
+        if self.system_prompt is None:
+            return
+        target = transport or self.transport
+        if not force and target.vmid in self._system_synced_vmids:
+            return
+        raw_cmd = f"/system {self.system_prompt}" if self.system_prompt else "/system off"
+        cmd_line, _, _ = prepare_serial_line(raw_cmd)
+        try:
+            target.send_line(cmd_line)
+            self._system_synced_vmids.add(target.vmid)
+        except Exception as exc:
+            if warn_on_error:
+                self.console.print(
+                    f"[yellow]Pozn.: /system na VM {target.vmid} se nepodařilo synchronizovat ({exc}).[/yellow]"
+                )
+            else:
+                raise
+
+    def _tool_peer_query(self, target: str, prompt: str) -> str:
+        if not self.coop_enabled:
+            raise RuntimeError("Cooperation is disabled (/coop off)")
+        profile = resolve_vm_target(target)
+        res = self.query_peer_vm(profile.vmid, prompt, stream_to_console=False)
+        return res.answer
+
+    def switch_vm(self, vmid: int, quiet: bool = False) -> None:
+        """Switch active transport to `vmid`, refresh metadata, and sync system prompt."""
+        self.transport = self._clone_transport_for_vm(vmid)
+        self.ctx_used = 0
+        self.tools_primed = False
+        self._sync_profile_metadata()
+        try:
+            self.vm_status_str = self.transport.vm_status()
+        except Exception as exc:
+            self.vm_status_str = f"unreachable ({exc})"
+        self._ensure_system_prompt_synced(warn_on_error=True)
+        if not quiet:
+            profile = get_vm_profile(vmid)
+            role_txt = f", role={profile.role}" if profile else ""
+            self.console.print(
+                f"[green]Přepnuto na VM {vmid} ({self.model_label}{role_txt}) · {self.vm_status_str}[/green]"
+            )
+
+    def query_peer_vm(
+        self,
+        vmid: int,
+        prompt: str,
+        *,
+        stream_to_console: bool = True,
+    ) -> TurnResult:
+        """Send one prompt to a peer VM without changing the active REPL VM."""
+        peer_transport = self._clone_transport_for_vm(vmid)
+        profile = get_vm_profile(vmid)
+        model_name = profile.model if profile else f"VM {vmid}"
+        self._ensure_system_prompt_synced(transport=peer_transport, warn_on_error=True)
+
+        expanded = expand_shortcodes(prompt)
+        line, was_multiline, was_truncated = prepare_serial_line(expanded)
+        if not line.strip():
+            return TurnResult(answer="", raw_text="", stats=None, elapsed_s=0.0)
+
+        if not stream_to_console:
+            return peer_transport.send_line(line)
+
+        self.console.print(f"[bold cyan][VM {vmid} · {model_name}][/bold cyan]")
+        if was_multiline:
+            self.console.print(
+                "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
+            )
+        if was_truncated:
+            self.console.print(
+                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+            )
+
+        renderer = AppendOnlyStreamRenderer(self.console, raw_mode=self.raw_mode)
+        result = peer_transport.send_line(line, on_chunk=renderer.feed)
+        renderer.finish(result.answer)
+
+        final_display = expand_shortcodes(result.answer)
+        think_txt, ans_txt, _ = split_think_and_answer(final_display)
+        if self.auto_render and not self.raw_mode and (think_txt or ans_txt):
+            self.console.rule("Markdown", style="dim cyan")
+            self.console.print(
+                render_turn_group(
+                    think_txt,
+                    ans_txt,
+                    False,
+                    False,
+                    result.stats,
+                    result.elapsed_s,
+                )
+            )
+        elif result.stats is not None:
+            self.console.print(format_stats_footer(result.stats, result.elapsed_s))
+        self.console.print()
+
+        self.last_think = think_txt
+        self.last_answer = ans_txt or final_display
+        self.last_stats = result.stats
+        self.last_latency_s = result.elapsed_s
+        self.history_turns.append(
+            {
+                "vmid": vmid,
+                "prompt": prompt,
+                "sent_line": line,
+                "answer": final_display,
+                "elapsed_s": round(result.elapsed_s, 3),
+                "stats": (
+                    {
+                        "prefill_tok": result.stats.prefill_tok,
+                        "prefill_tps": result.stats.prefill_tps,
+                        "decode_tok": result.stats.decode_tok,
+                        "decode_tps": result.stats.decode_tps,
+                        "cores": result.stats.cores,
+                        "ctx_used": result.stats.ctx_used,
+                        "ctx_max": result.stats.ctx_max,
+                    }
+                    if result.stats
+                    else None
+                ),
+            }
+        )
+        return result
 
     def _print_banner(self) -> None:
         try:
@@ -579,6 +769,228 @@ class AiosReplApp:
             title=f"📄 {path_arg}" if res.ok else f"❌ read_file: {path_arg}",
         )
 
+    def _handle_system_command(self, arg: str) -> None:
+        sub = arg.strip()
+        lower = sub.lower()
+        if not sub:
+            if self.system_prompt:
+                self.console.print(f"[cyan]System prompt:[/cyan] {self.system_prompt}")
+            else:
+                self.console.print("[dim]System prompt je vypnutý.[/dim]")
+            return
+        if lower == "default":
+            self.system_prompt = DEFAULT_SYSTEM_PROMPT
+            self._system_synced_vmids.discard(self.transport.vmid)
+            self._ensure_system_prompt_synced(force=True, warn_on_error=True)
+            self.console.print("[green]System prompt nastaven na výchozí (DEFAULT_SYSTEM_PROMPT).[/green]")
+            return
+        if lower in {"off", "clear"}:
+            self.system_prompt = ""
+            self._system_synced_vmids.discard(self.transport.vmid)
+            self._ensure_system_prompt_synced(force=True, warn_on_error=True)
+            self.console.print("[yellow]System prompt vypnut (/system off).[/yellow]")
+            return
+        self.system_prompt = sub
+        self._system_synced_vmids.discard(self.transport.vmid)
+        self._ensure_system_prompt_synced(force=True, warn_on_error=True)
+        self.console.print("[green]System prompt aktualizován.[/green]")
+
+    def _handle_vm_command(self, arg: str) -> None:
+        sub = arg.strip()
+        if not sub or sub.lower() == "list":
+            proxmox_vms: dict[int, dict[str, object]] = {}
+            proxmox_ok = False
+            try:
+                proxmox_vms = self.proxmox.list_vms()
+                proxmox_ok = True
+            except Exception:
+                proxmox_ok = False
+
+            table = Table(title="AIOS VM Registr", border_style="cyan", show_lines=False)
+            table.add_column("Akt.", justify="center", no_wrap=True)
+            table.add_column("VMID", style="bold cyan", no_wrap=True)
+            table.add_column("Aliasy", style="magenta")
+            table.add_column("Model", style="white")
+            table.add_column("Role", style="green", no_wrap=True)
+            table.add_column("Skupina", style="dim", no_wrap=True)
+            table.add_column("RAM (~GB)", justify="right", no_wrap=True)
+            table.add_column("Proxmox", no_wrap=True)
+
+            for profile in list_vm_profiles():
+                active = "*" if profile.vmid == self.transport.vmid else ""
+                if proxmox_ok:
+                    vm_info = proxmox_vms.get(profile.vmid)
+                    status_lbl = str(vm_info["status"]) if vm_info else "missing"
+                else:
+                    status_lbl = "unknown"
+                table.add_row(
+                    active,
+                    str(profile.vmid),
+                    ", ".join(profile.aliases),
+                    profile.model,
+                    profile.role,
+                    profile.mode_group,
+                    f"{profile.approx_ram_gb:.1f}",
+                    status_lbl,
+                )
+            self.console.print(table)
+            return
+
+        try:
+            profile = resolve_vm_target(sub)
+        except ValueError:
+            self.console.print(
+                f"[red]Neznámá VM '{sub}'. Použij /vm list nebo ID/alias (250/small, 252/chat, 253/coder, 254/next, 255/superman).[/red]"
+            )
+            return
+        self.switch_vm(profile.vmid)
+
+    def _handle_coop_command(self, arg: str) -> None:
+        sub = arg.strip().lower()
+        if sub == "on":
+            self.coop_enabled = True
+            self.tools_primed = False
+            self.console.print("[green]Inter-VM spolupráce (/coop) zapnuta.[/green]")
+            return
+        if sub == "off":
+            self.coop_enabled = False
+            self.tools_primed = False
+            self.console.print("[yellow]Inter-VM spolupráce (/coop) vypnuta.[/yellow]")
+            return
+        if sub in {"", "status"}:
+            state = "ON" if self.coop_enabled else "OFF"
+            self.console.print(
+                f"[cyan]Coop: {state}[/cyan] · cíle: small(250), chat(252), coder(253), next(254), superman(255)"
+            )
+            return
+        self.console.print("[yellow]Použití: /coop [on|off|status][/yellow]")
+
+    def _handle_delegate_command(self, cmd: str, arg: str) -> None:
+        parts = arg.split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            self.console.print(
+                "[yellow]Použití: /delegate <target> <úkol> (nebo /delegate! pro předání výsledku aktivní VM)[/yellow]"
+            )
+            return
+        target_spec, task = parts[0], parts[1].strip()
+        try:
+            profile = resolve_vm_target(target_spec)
+        except ValueError:
+            self.console.print(f"[red]Neznámá cílová VM: {target_spec}[/red]")
+            return
+        res = self.query_peer_vm(profile.vmid, task, stream_to_console=True)
+        if cmd == "/delegate!":
+            tool_res = ToolResult(
+                name="ask_vm",
+                ok=True,
+                output=f"[VM {profile.vmid} · {profile.model}] {res.answer}",
+            )
+            self.send_and_render(format_tool_result_for_model(tool_res))
+
+    def _handle_review_command(self, arg: str) -> None:
+        if not self.last_answer:
+            self.console.print("[yellow]Zatím není žádná odpověď ke kontrole.[/yellow]")
+            return
+        target_spec = arg.strip() or ("next" if self.transport.vmid != 254 else "chat")
+        try:
+            profile = resolve_vm_target(target_spec)
+        except ValueError:
+            self.console.print(f"[red]Neznámá cílová VM pro review: {target_spec}[/red]")
+            return
+        blocks = extract_code_blocks(self.last_answer)
+        payload = "\n\n".join(code for _, code in blocks) if blocks else self.last_answer
+        review_prompt = (
+            "Review this concisely for bugs, edge cases, and improvements: "
+            + payload
+        )
+        self.query_peer_vm(profile.vmid, review_prompt, stream_to_console=True)
+
+    def switch_mode(self, mode: str) -> bool:
+        """Query or switch Proxmox VM mode (`status`, `trio`, `superman`)."""
+        sub = mode.strip().lower() or "status"
+        if sub not in {"status", "trio", "superman"}:
+            self.console.print("[yellow]Použití: /mode [status|trio|superman][/yellow]")
+            return False
+
+        vms = self.proxmox.list_vms()
+        if sub == "status":
+            try:
+                free_gb = self.proxmox.host_free_mem_gb()
+                free_str = f"{free_gb:.1f} GiB"
+            except Exception as exc:
+                free_str = f"unknown ({exc})"
+
+            table = Table(title=f"Proxmox Mode Status (free RAM: {free_str})", border_style="cyan")
+            table.add_column("VMID", style="bold cyan", no_wrap=True)
+            table.add_column("Název", style="white")
+            table.add_column("Skupina", style="magenta", no_wrap=True)
+            table.add_column("~RAM", justify="right", no_wrap=True)
+            table.add_column("Stav", no_wrap=True)
+            for profile in list_vm_profiles():
+                info = vms.get(profile.vmid)
+                st = str(info["status"]) if info else "missing"
+                table.add_row(
+                    str(profile.vmid),
+                    profile.name,
+                    profile.mode_group,
+                    f"{profile.approx_ram_gb:.1f} GB",
+                    st,
+                )
+            self.console.print(table)
+            return True
+
+        if sub == "superman":
+            if 255 not in vms:
+                self.console.print(
+                    f"[red]VM 255 (asm-llm-235b-superman) není na hostu {self.transport.host} nasazena.[/red]\n"
+                    f"[yellow]Spusť na Proxmox hostu skript scripts/deploy_superman_235b.sh "
+                    f"(např.: ssh {self.transport.user}@{self.transport.host} 'bash -s' < scripts/deploy_superman_235b.sh).[/yellow]"
+                )
+                return False
+            for vid in (250, 252, 253, 254):
+                info = vms.get(vid)
+                if info and str(info.get("status", "")).lower() == "running":
+                    self.console.print(f"[dim]Zastavuji VM {vid}...[/dim]")
+                    self.proxmox.stop_vm(vid)
+            if str(vms[255].get("status", "")).lower() != "running":
+                self.console.print("[cyan]Spouštím VM 255 (Superman 235B)...[/cyan]")
+                self.proxmox.start_vm(255)
+            self.switch_vm(255)
+            return True
+
+        # sub == "trio"
+        info_255 = vms.get(255)
+        if info_255 and str(info_255.get("status", "")).lower() == "running":
+            self.console.print("[dim]Zastavuji VM 255 (Superman)...[/dim]")
+            self.proxmox.stop_vm(255)
+
+        trio_present = [vid for vid in (252, 253, 254) if vid in vms]
+        if not trio_present:
+            self.console.print(
+                "[red]Žádná Trio VM (252, 253, 254) není na Proxmox hostu nalezena.[/red]"
+            )
+            return False
+
+        for vid in trio_present:
+            if str(vms[vid].get("status", "")).lower() != "running":
+                self.console.print(f"[cyan]Spouštím VM {vid}...[/cyan]")
+                self.proxmox.start_vm(vid)
+
+        target_vm = 252 if 252 in trio_present else trio_present[0]
+        self.switch_vm(target_vm)
+        return True
+
+    def _handle_mode_command(self, arg: str) -> None:
+        try:
+            self.switch_mode(arg)
+        except Exception as exc:
+            self.console.print(f"[red]Chyba /mode: {exc}[/red]")
+
+    def _allowed_tool_names(self) -> set[str]:
+        if self.coop_enabled:
+            return set(TOOL_SPECS.keys())
+        return {name for name in TOOL_SPECS if name not in {"ask_vm", "ask_coder"}}
+
     def _run_tool_loop(
         self,
         result: TurnResult,
@@ -587,7 +999,8 @@ class AiosReplApp:
     ) -> tuple[TurnResult, str, list[tuple[ToolCall, ToolResult]]]:
         """Execute up to `self.max_tool_steps` tool calls emitted by the model."""
         attempt_tools: list[tuple[ToolCall, ToolResult]] = []
-        tool_calls = parse_tool_calls(ans_txt)
+        allowed = self._allowed_tool_names()
+        tool_calls = parse_tool_calls(ans_txt, allowed_names=allowed)
         steps = 0
         while tool_calls and steps < self.max_tool_steps:
             steps += 1
@@ -611,7 +1024,7 @@ class AiosReplApp:
                 followup_line,
                 history_prompt=followup_prompt,
             )
-            tool_calls = parse_tool_calls(ans_txt)
+            tool_calls = parse_tool_calls(ans_txt, allowed_names=allowed)
         return result, ans_txt, attempt_tools
 
     def _run_llm_sanity_check(
@@ -646,10 +1059,13 @@ class AiosReplApp:
 
         cmd_token = stripped.split(maxsplit=1)[0].lower()
         is_remote_cmd = cmd_token in _REMOTE_OS_COMMANDS
+        if cmd_token != "/halt":
+            self._ensure_system_prompt_synced(warn_on_error=True)
 
         if not (self.tools_enabled and not is_remote_cmd and self.workflow_mode != "off"):
             will_prime = self.tools_enabled and not self.tools_primed and not is_remote_cmd
-            wire_source = f"{build_tool_primer()} User: {expanded}" if will_prime else expanded
+            primer = build_tool_primer(include_coop=self.coop_enabled)
+            wire_source = f"{primer} User: {expanded}" if will_prime else expanded
 
             line, was_multiline, was_truncated = prepare_serial_line(wire_source)
             if not line.strip():
@@ -680,6 +1096,8 @@ class AiosReplApp:
             elif cmd in {"/clear", "/new", "/reset"}:
                 self.ctx_used = 0
                 self.tools_primed = False
+                self._system_synced_vmids.discard(self.transport.vmid)
+                self._ensure_system_prompt_synced(force=True, warn_on_error=True)
             elif cmd == "/bench":
                 self.tools_primed = False
 
@@ -693,7 +1111,11 @@ class AiosReplApp:
         self.last_prompt = prompt
         self.prompt_history.append(prompt)
 
-        hints = detect_task_hints(expanded, self.tool_executor.cwd)
+        hints = detect_task_hints(
+            expanded,
+            self.tool_executor.cwd,
+            coop_enabled=self.coop_enabled,
+        )
         if hints.needs_tool:
             self.console.print(f"[dim]🧭 Workflow: {hints.suggested_tool_hint}[/dim]")
 
@@ -706,8 +1128,9 @@ class AiosReplApp:
 
         for attempt in range(1, self.max_retries + 1):
             will_prime = hints.needs_tool and not self.tools_primed
+            primer = build_tool_primer(include_coop=self.coop_enabled)
             wire_source = (
-                f"{build_tool_primer()} User: {next_body}" if will_prime else next_body
+                f"{primer} User: {next_body}" if will_prime else next_body
             )
             line, was_multiline, was_truncated = prepare_serial_line(wire_source)
             if not line.strip():
@@ -767,6 +1190,8 @@ class AiosReplApp:
                     self.transport.send_line("/clear")
                     self.ctx_used = 0
                     self.tools_primed = False
+                    self._system_synced_vmids.discard(self.transport.vmid)
+                    self._ensure_system_prompt_synced(force=True, warn_on_error=True)
                 next_body = build_retry_prompt(
                     expanded, reason, hints, attempt + 1, previous_answer=ans_txt
                 )
@@ -797,6 +1222,48 @@ class AiosReplApp:
 
         if cmd == "/workflow":
             self._handle_workflow_command(arg)
+            return True
+
+        if cmd == "/system":
+            self._handle_system_command(arg)
+            return True
+
+        if cmd == "/vm":
+            self._handle_vm_command(arg)
+            return True
+
+        if cmd == "/coop":
+            self._handle_coop_command(arg)
+            return True
+
+        if cmd in {"/delegate", "/delegate!"}:
+            self._handle_delegate_command(cmd, arg)
+            return True
+
+        if cmd == "/review":
+            self._handle_review_command(arg)
+            return True
+
+        if cmd == "/mode":
+            self._handle_mode_command(arg)
+            return True
+
+        if stripped.startswith("@"):
+            target_token = parts[0][1:]
+            if not target_token:
+                self.console.print("[yellow]Použití: @<vm|alias> <prompt>[/yellow]")
+                return True
+            try:
+                profile = resolve_vm_target(target_token)
+            except ValueError:
+                self.console.print(
+                    f"[red]Neznámá cílová VM '@{target_token}'. Dostupné: small/250, chat/252, coder/253, next/254, superman/255.[/red]"
+                )
+                return True
+            if not arg:
+                self.console.print(f"[yellow]Použití: @{target_token} <prompt>[/yellow]")
+                return True
+            self.query_peer_vm(profile.vmid, arg, stream_to_console=True)
             return True
 
         if cmd == "/cwd":
@@ -1085,6 +1552,7 @@ class AiosReplApp:
         """Run a single prompt non-interactively and exit."""
         try:
             self._apply_initial_sampling()
+            self._ensure_system_prompt_synced(warn_on_error=True)
             self.send_and_render(prompt)
             return 0
         except Exception as exc:
@@ -1094,6 +1562,7 @@ class AiosReplApp:
     def run_repl(self) -> int:
         """Start interactive prompt_toolkit REPL loop."""
         self._apply_initial_sampling()
+        self._ensure_system_prompt_synced(warn_on_error=True)
         self._print_banner()
         kb = build_key_bindings(self.submit_with_enter_ref)
         session: PromptSession[str] = PromptSession(
