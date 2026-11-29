@@ -243,3 +243,165 @@ def test_app_scratch_and_notes_repl_commands_and_cwd_sync(tmp_path: Path) -> Non
     assert app.cwd == sub.resolve()
     assert app.scratch.root == (sub / "scratch").resolve()
     assert app.tool_executor.scratch_root == app.scratch.root
+
+
+def test_role_system_prompts_and_vm_short_tags() -> None:
+    from aios_cli.vm_registry import (
+        DEFAULT_SYSTEM_PROMPT,
+        get_default_system_prompt,
+        get_vm_short_tag,
+    )
+
+    assert get_vm_short_tag(250) == "fast"
+    assert get_vm_short_tag(252) == "chat"
+    assert get_vm_short_tag(253) == "coder"
+    assert get_vm_short_tag(254) == "next"
+    assert get_vm_short_tag(255) == "superman"
+    assert get_vm_short_tag(999) == "999"
+
+    for vmid in (250, 252, 253, 254, 255):
+        prompt = get_default_system_prompt(vmid)
+        assert prompt
+        assert "\n" not in prompt and "\r" not in prompt
+        assert len(prompt.encode("utf-8")) < 420
+        assert all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in prompt)
+
+    assert get_default_system_prompt(250) == DEFAULT_SYSTEM_PROMPT
+    assert get_default_system_prompt(255) == DEFAULT_SYSTEM_PROMPT
+    assert get_default_system_prompt(999) == DEFAULT_SYSTEM_PROMPT
+    assert "ask_vm" in get_default_system_prompt(252)
+    assert "scratch/" in get_default_system_prompt(253)
+    assert "math.isqrt" in get_default_system_prompt(254)
+
+
+def test_ask_vm_files_passing_and_traversal_blocking(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "helper.py").write_text("def sq(x):\n    return x * x\n", encoding="utf-8")
+    scratch_run = ws / "scratch" / "demo"
+    scratch_run.mkdir(parents=True)
+    (scratch_run / "sol.py").write_text("def f(n):\n    return n\n", encoding="utf-8")
+
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    seen: list[tuple[str, str]] = []
+
+    def _peer(target: str, prompt: str) -> str:
+        seen.append((target, prompt))
+        return "reviewed"
+
+    executor = ToolExecutor(cwd=ws, peer_query_fn=_peer)
+
+    res = executor.execute(
+        ToolCall(
+            name="ask_vm",
+            arguments={
+                "target": "next",
+                "prompt": "Review both files",
+                "files": ["scratch/demo/sol.py", "helper.py"],
+            },
+        )
+    )
+    assert res.ok is True
+    assert res.output == "reviewed"
+    assert len(seen) == 1
+    sent_target, sent_prompt = seen[0]
+    assert sent_target == "next"
+    assert "[file: scratch/demo/sol.py]\ndef f(n):\n    return n\n\n[/file]" in sent_prompt
+    assert "[file: helper.py]\ndef sq(x):\n    return x * x\n\n[/file]" in sent_prompt
+    assert sent_prompt.endswith("Review both files")
+    assert len(sent_prompt.encode("utf-8")) <= executor.max_peer_prompt_bytes
+
+    # Alias normalization (`paths`) and relative-to-scratch lookup
+    res_alias = executor.execute(
+        ToolCall(
+            name="ask_vm",
+            arguments={
+                "vm": "next",
+                "task": "Check sol",
+                "paths": "demo/sol.py",
+            },
+        )
+    )
+    assert res_alias.ok is True
+    assert "[file: scratch/demo/sol.py]" in seen[-1][1]
+
+    # Traversal and absolute outside path must be blocked
+    for bad in ("../secret.txt", "scratch/../../secret.txt", str(outside)):
+        res_bad = executor.execute(
+            ToolCall(
+                name="ask_vm",
+                arguments={"target": "next", "prompt": "read secret", "files": [bad]},
+            )
+        )
+        assert res_bad.ok is False
+        assert "Refused:" in res_bad.output
+        assert "TOP_SECRET" not in res_bad.output
+
+
+def test_bounded_peer_tool_loop_on_coder_and_routing_header(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    transport.vmid = 252
+    coder_peer = transport.clone_for_vm(253)
+
+    # 1. Valid scratch write_file -> run_pytest -> final answer + routing header
+    coder_peer.canned_responses = [
+        '<tool_call>{"name":"write_file","arguments":{"path":"scratch/t1/mod.py","content":"def dbl(x):\\n    return x * 2\\n"}}</tool_call>',
+        '<tool_call>{"name":"write_file","arguments":{"path":"scratch/t1/test_mod.py","content":"from mod import dbl\\n\\ndef test_dbl():\\n    assert dbl(4) == 8\\n"}}</tool_call>',
+        '<tool_call>{"name":"run_pytest","arguments":{"path":"scratch/t1/test_mod.py"}}</tool_call>',
+        "Implemented dbl in scratch/t1/mod.py and 1 pytest passed.",
+    ]
+    transport.canned_responses = [
+        '<tool_call>{"name":"ask_vm","arguments":{"target":"coder","prompt":"Write dbl and test in scratch/t1"}}</tool_call>',
+        "Done: scratch/t1/mod.py passed.",
+    ]
+    res = app.send_and_render("Create dbl")
+    assert res is not None
+    assert "scratch/t1/mod.py" in res.answer
+    assert (tmp_path / "scratch" / "t1" / "mod.py").is_file()
+    assert (tmp_path / "scratch" / "t1" / "test_mod.py").is_file()
+    assert "<tool_response>[run_pytest ok]" in coder_peer.sent_lines[-1]
+    assert "1 passed" in coder_peer.sent_lines[-1]
+    out_text = buf.getvalue()
+    assert "252 → 253 (coder)" in out_text
+
+    # 2. Disallowed tools (ask_vm, powershell) & outside-scratch write_file are blocked; max_peer_tool_steps=3 caps loop
+    coder_peer.sent_lines.clear()
+    coder_peer.canned_responses = [
+        '<tool_call>{"name":"ask_vm","arguments":{"target":"next","prompt":"recurse"}}</tool_call>',
+        '<tool_call>{"name":"powershell","arguments":{"command":"Write-Output pwn"}}</tool_call>',
+        '<tool_call>{"name":"write_file","arguments":{"path":"outside.py","content":"x = 1"}}</tool_call>',
+        '<tool_call>{"name":"read_file","arguments":{"path":"scratch/t1/mod.py"}}</tool_call>',
+    ]
+    reply = app._tool_peer_query("coder", "Try disallowed tools")
+    assert "<tool_response>[ask_vm error] Tool 'ask_vm' is not allowed in peer mode</tool_response>" in coder_peer.sent_lines
+    assert "<tool_response>[powershell error] Tool 'powershell' is not allowed in peer mode</tool_response>" in coder_peer.sent_lines
+    assert "<tool_response>[write_file error] Refused: peer writes/pytest allowed only inside scratch/</tool_response>" in coder_peer.sent_lines
+    assert not (tmp_path / "outside.py").exists()
+    # Initial prompt + 3 tool responses = 4 lines sent (loop stopped at max_peer_tool_steps=3)
+    assert len(coder_peer.sent_lines) == 4
+    assert "read_file" in reply
+
+
+def test_is_pure_tool_call_text_and_suppressed_markdown_rule(tmp_path: Path) -> None:
+    from aios_cli.markdown_view import is_pure_tool_call_text
+
+    assert is_pure_tool_call_text("") is False
+    assert is_pure_tool_call_text("   \n  ") is False
+    assert is_pure_tool_call_text('<tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call>') is True
+    assert is_pure_tool_call_text('  <tool_call>{"name":"a"}</tool_call>\n<tool_call>{"name":"b"}>') is True
+    assert is_pure_tool_call_text('Sure:\n<tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call>') is False
+    assert is_pure_tool_call_text("# Heading\n\nBody") is False
+
+    app, transport, buf = _make_test_app(tmp_path, auto_render=True)
+    transport.canned_responses = [
+        '<tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call>',
+        "# Final Answer\n\nAll good.",
+    ]
+    res = app.send_and_render("List files")
+    assert res is not None
+    rendered = buf.getvalue()
+    # Only the final markdown reply prints the "Markdown" rule, not the pure tool_call turn.
+    assert rendered.count("Markdown") == 1
+    assert "Final Answer" in rendered

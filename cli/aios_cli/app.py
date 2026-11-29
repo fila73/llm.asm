@@ -32,6 +32,7 @@ from .markdown_view import (
     AppendOnlyStreamRenderer,
     extract_code_blocks,
     format_stats_footer,
+    is_pure_tool_call_text,
     render_turn_group,
     split_think_and_answer,
 )
@@ -57,7 +58,10 @@ from .transport import (
 )
 from .vm_registry import (
     DEFAULT_SYSTEM_PROMPT,
+    SYSTEM_PROMPT_AUTO,
+    get_default_system_prompt,
     get_vm_profile,
+    get_vm_short_tag,
     list_vm_profiles,
     resolve_vm_target,
 )
@@ -129,6 +133,8 @@ _REMOTE_OS_COMMANDS: set[str] = {
 _SAMPLING_MODE_RE = re.compile(r"\[mode\]\s+temp=([0-9.]+)\s+topp=([0-9.]+)\s+seed=(\d+)")
 
 _EMOJI_TOKEN_RE = re.compile(r":([a-z0-9_+-]*)$")
+
+PEER_ALLOWED_TOOLS: frozenset[str] = frozenset({"write_file", "read_file", "run_pytest"})
 
 
 def configure_utf8_console() -> None:
@@ -378,6 +384,13 @@ class AiosReplApp:
             vmid=vmid,
         )
 
+    def _effective_system_prompt(self, vmid: int) -> str | None:
+        if self.system_prompt is None:
+            return None
+        if self.system_prompt == SYSTEM_PROMPT_AUTO:
+            return get_default_system_prompt(vmid)
+        return self.system_prompt
+
     def _ensure_system_prompt_synced(
         self,
         transport: SerialTransport | None = None,
@@ -385,12 +398,13 @@ class AiosReplApp:
         force: bool = False,
         warn_on_error: bool = False,
     ) -> None:
-        if self.system_prompt is None:
-            return
         target = transport or self.transport
+        effective = self._effective_system_prompt(target.vmid)
+        if effective is None:
+            return
         if not force and target.vmid in self._system_synced_vmids:
             return
-        raw_cmd = f"/system {self.system_prompt}" if self.system_prompt else "/system off"
+        raw_cmd = f"/system {effective}" if effective else "/system off"
         cmd_line, _, _ = prepare_serial_line(raw_cmd)
         try:
             target.send_line(cmd_line)
@@ -407,7 +421,13 @@ class AiosReplApp:
         if not self.coop_enabled:
             raise RuntimeError("Cooperation is disabled (/coop off)")
         profile = resolve_vm_target(target)
-        res = self.query_peer_vm(profile.vmid, prompt, stream_to_console=False)
+        res = self.query_peer_vm(
+            profile.vmid,
+            prompt,
+            stream_to_console=False,
+            allow_peer_tools=(profile.vmid == 253),
+            max_peer_tool_steps=3,
+        )
         return res.answer
 
     def switch_vm(self, vmid: int, quiet: bool = False) -> None:
@@ -428,44 +448,22 @@ class AiosReplApp:
                 f"[green]Přepnuto na VM {vmid} ({self.model_label}{role_txt}) · {self.vm_status_str}[/green]"
             )
 
-    def query_peer_vm(
+    def _stream_peer_line(
         self,
+        peer_transport: SerialTransport,
         vmid: int,
         prompt: str,
-        *,
-        stream_to_console: bool = True,
+        line: str,
     ) -> TurnResult:
-        """Send one prompt to a peer VM without changing the active REPL VM."""
-        peer_transport = self._clone_transport_for_vm(vmid)
-        profile = get_vm_profile(vmid)
-        model_name = profile.model if profile else f"VM {vmid}"
-        self._ensure_system_prompt_synced(transport=peer_transport, warn_on_error=True)
-
-        expanded = expand_shortcodes(prompt)
-        line, was_multiline, was_truncated = prepare_serial_line(expanded)
-        if not line.strip():
-            return TurnResult(answer="", raw_text="", stats=None, elapsed_s=0.0)
-
-        if not stream_to_console:
-            return peer_transport.send_line(line)
-
-        self.console.print(f"[bold cyan][VM {vmid} · {model_name}][/bold cyan]")
-        if was_multiline:
-            self.console.print(
-                "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
-            )
-        if was_truncated:
-            self.console.print(
-                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
-            )
-
+        """Stream one serial line to a peer VM, render output, and record history."""
         renderer = AppendOnlyStreamRenderer(self.console, raw_mode=self.raw_mode)
         result = peer_transport.send_line(line, on_chunk=renderer.feed)
         renderer.finish(result.answer)
 
         final_display = expand_shortcodes(result.answer)
         think_txt, ans_txt, _ = split_think_and_answer(final_display)
-        if self.auto_render and not self.raw_mode and (think_txt or ans_txt):
+        pure_tool_only = not think_txt and is_pure_tool_call_text(ans_txt)
+        if self.auto_render and not self.raw_mode and (think_txt or ans_txt) and not pure_tool_only:
             self.console.rule("Markdown", style="dim cyan")
             self.console.print(
                 render_turn_group(
@@ -507,6 +505,114 @@ class AiosReplApp:
                 ),
             }
         )
+        return result
+
+    def _run_peer_tool_loop(
+        self,
+        peer_transport: SerialTransport,
+        vmid: int,
+        initial_result: TurnResult,
+        *,
+        stream_to_console: bool,
+        max_peer_tool_steps: int,
+    ) -> TurnResult:
+        """Execute a bounded scratch-sandboxed tool loop for a peer VM."""
+        result = initial_result
+        steps = 0
+        while steps < max_peer_tool_steps:
+            tool_calls = parse_tool_calls(result.answer, allowed_names=None)
+            if not tool_calls:
+                break
+            steps += 1
+            call = tool_calls[0]
+            self._print_tool_call(call)
+
+            if call.name not in PEER_ALLOWED_TOOLS:
+                tr = ToolResult(
+                    name=call.name,
+                    ok=False,
+                    output=f"Tool '{call.name}' is not allowed in peer mode",
+                )
+            elif call.name in {"write_file", "run_pytest"} and not self.tool_executor.is_in_scratch(
+                str(call.arguments.get("path", "."))
+            ):
+                tr = ToolResult(
+                    name=call.name,
+                    ok=False,
+                    output="Refused: peer writes/pytest allowed only inside scratch/",
+                )
+            else:
+                tr = self.tool_executor.execute(call)
+                if tr.ok and call.name == "write_file":
+                    raw_path = str(call.arguments.get("path", "")).strip()
+                    if raw_path and self.tool_executor.is_in_scratch(raw_path):
+                        written_path = self.tool_executor.resolve_path(raw_path)
+                        self.console.print(f"[dim]📄 {file_link_markup(written_path)}[/dim]")
+
+            self._print_tool_result(tr)
+            followup_prompt = format_tool_result_for_model(tr)
+            followup_line, _, _ = prepare_serial_line(followup_prompt)
+            if stream_to_console:
+                result = self._stream_peer_line(peer_transport, vmid, followup_prompt, followup_line)
+            else:
+                result = peer_transport.send_line(followup_line)
+        return result
+
+    def query_peer_vm(
+        self,
+        vmid: int,
+        prompt: str,
+        *,
+        stream_to_console: bool = True,
+        allow_peer_tools: bool = False,
+        max_peer_tool_steps: int = 3,
+    ) -> TurnResult:
+        """Send one prompt to a peer VM without changing the active REPL VM."""
+        peer_transport = self._clone_transport_for_vm(vmid)
+        profile = get_vm_profile(vmid)
+        model_name = profile.model if profile else f"VM {vmid}"
+        self._ensure_system_prompt_synced(transport=peer_transport, warn_on_error=True)
+
+        expanded = expand_shortcodes(prompt)
+        line, was_multiline, was_truncated = prepare_serial_line(expanded)
+        if not line.strip():
+            return TurnResult(answer="", raw_text="", stats=None, elapsed_s=0.0)
+
+        short_tag = get_vm_short_tag(vmid)
+        self.console.print(
+            f"[bold cyan]🤖 {self.transport.vmid} → {vmid} ({short_tag}) · [VM {vmid} · {model_name}][/bold cyan]"
+        )
+
+        if not stream_to_console:
+            result = peer_transport.send_line(line)
+            if allow_peer_tools and max_peer_tool_steps > 0:
+                result = self._run_peer_tool_loop(
+                    peer_transport,
+                    vmid,
+                    result,
+                    stream_to_console=False,
+                    max_peer_tool_steps=max_peer_tool_steps,
+                )
+            return result
+
+        if was_multiline:
+            self.console.print(
+                "[dim]Pozn.: víceřádkový prompt byl sloučen mezerami pro jednořádkovou sériovou konzoli.[/dim]"
+            )
+        if was_truncated:
+            self.console.print(
+                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+            )
+
+        result = self._stream_peer_line(peer_transport, vmid, prompt, line)
+        if allow_peer_tools and max_peer_tool_steps > 0:
+            result = self._run_peer_tool_loop(
+                peer_transport,
+                vmid,
+                result,
+                stream_to_console=True,
+                max_peer_tool_steps=max_peer_tool_steps,
+            )
         return result
 
     def _print_banner(self) -> None:
@@ -594,8 +700,9 @@ class AiosReplApp:
 
         final_display = expand_shortcodes(result.answer)
         think_txt, ans_txt, _ = split_think_and_answer(final_display)
+        pure_tool_only = not think_txt and is_pure_tool_call_text(ans_txt)
 
-        if self.auto_render and not self.raw_mode and (think_txt or ans_txt):
+        if self.auto_render and not self.raw_mode and (think_txt or ans_txt) and not pure_tool_only:
             self.console.rule("Markdown", style="dim cyan")
             self.console.print(
                 render_turn_group(
@@ -848,25 +955,30 @@ class AiosReplApp:
         sub = arg.strip()
         lower = sub.lower()
         if not sub:
-            if self.system_prompt:
+            if self.system_prompt == SYSTEM_PROMPT_AUTO:
+                effective = get_default_system_prompt(self.transport.vmid)
+                self.console.print(
+                    f"[cyan]System prompt:[/cyan] role-based defaults (VM {self.transport.vmid}: {effective})"
+                )
+            elif self.system_prompt:
                 self.console.print(f"[cyan]System prompt:[/cyan] {self.system_prompt}")
             else:
                 self.console.print("[dim]System prompt je vypnutý.[/dim]")
             return
         if lower == "default":
-            self.system_prompt = DEFAULT_SYSTEM_PROMPT
-            self._system_synced_vmids.discard(self.transport.vmid)
+            self.system_prompt = SYSTEM_PROMPT_AUTO
+            self._system_synced_vmids.clear()
             self._ensure_system_prompt_synced(force=True, warn_on_error=True)
-            self.console.print("[green]System prompt nastaven na výchozí (DEFAULT_SYSTEM_PROMPT).[/green]")
+            self.console.print("[green]System prompt nastaven na výchozí (role-based defaults).[/green]")
             return
-        if lower in {"off", "clear"}:
+        if lower in {"off", "none", "clear"}:
             self.system_prompt = ""
-            self._system_synced_vmids.discard(self.transport.vmid)
+            self._system_synced_vmids.clear()
             self._ensure_system_prompt_synced(force=True, warn_on_error=True)
             self.console.print("[yellow]System prompt vypnut (/system off).[/yellow]")
             return
         self.system_prompt = sub
-        self._system_synced_vmids.discard(self.transport.vmid)
+        self._system_synced_vmids.clear()
         self._ensure_system_prompt_synced(force=True, warn_on_error=True)
         self.console.print("[green]System prompt aktualizován.[/green]")
 

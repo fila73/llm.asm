@@ -740,11 +740,11 @@ def test_vm_registry_and_resolve_vm_target() -> None:
 
 def test_system_prompt_flags_repl_clear_and_vm_switch(tmp_path: Path) -> None:
     from aios_cli.__main__ import build_parser, main
-    from aios_cli.vm_registry import DEFAULT_SYSTEM_PROMPT
+    from aios_cli.vm_registry import SYSTEM_PROMPT_AUTO, get_default_system_prompt
 
     parser = build_parser()
     args_default = parser.parse_args(["--mock"])
-    assert args_default.system == DEFAULT_SYSTEM_PROMPT
+    assert args_default.system is None
     assert args_default.no_system is False
     assert args_default.no_coop is False
     assert args_default.mode is None
@@ -755,6 +755,7 @@ def test_system_prompt_flags_repl_clear_and_vm_switch(tmp_path: Path) -> None:
     assert args_custom.mode == "trio"
 
     assert main(["--mock", "--vmid", "252", "--once", "ahoj"]) == 0
+    assert main(["--mock", "--vmid", "252", "--system", "Be brief.", "--once", "ahoj"]) == 0
     assert main(["--mock", "--vmid", "252", "--no-system", "--once", "ahoj"]) == 0
 
     transport = MockTransport(vmid=252)
@@ -764,18 +765,20 @@ def test_system_prompt_flags_repl_clear_and_vm_switch(tmp_path: Path) -> None:
         no_color=True,
         history_path=tmp_path / "hist",
         tools_enabled=False,
-        system_prompt=DEFAULT_SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT_AUTO,
     )
     app.console = Console(file=out_buf, force_terminal=False, no_color=True, width=120)
 
+    prompt_252 = get_default_system_prompt(252)
+    prompt_253 = get_default_system_prompt(253)
     assert app.run_once("ahoj") == 0
-    assert transport.sent_lines[0] == f"/system {DEFAULT_SYSTEM_PROMPT}"
+    assert transport.sent_lines[0] == f"/system {prompt_252}"
     assert transport.sent_lines[1] == "ahoj"
 
-    # /clear re-syncs active system prompt
+    # /clear re-syncs active role-based system prompt
     assert app.handle_input("/clear") is True
     assert transport.sent_lines[-2] == "/clear"
-    assert transport.sent_lines[-1] == f"/system {DEFAULT_SYSTEM_PROMPT}"
+    assert transport.sent_lines[-1] == f"/system {prompt_252}"
 
     # /system custom, /system off, /system default, and /vm switch auto-sync
     assert app.handle_input("/system Odpovídej česky.") is True
@@ -790,7 +793,13 @@ def test_system_prompt_flags_repl_clear_and_vm_switch(tmp_path: Path) -> None:
     assert app.handle_input("/system off") is True
     assert app.transport.sent_lines[-1] == "/system off"
     assert app.handle_input("/system default") is True
-    assert app.transport.sent_lines[-1] == f"/system {DEFAULT_SYSTEM_PROMPT}"
+    assert app.transport.sent_lines[-1] == f"/system {prompt_253}"
+    assert app.handle_input("/system") is True
+    assert "role-based defaults" in out_buf.getvalue()
+
+    assert app.handle_input("/vm chat") is True
+    assert app.transport.vmid == 252
+    assert app.transport.sent_lines[-1] == f"/system {prompt_252}"
 
 
 def test_vm_switching_peer_queries_delegate_and_review(tmp_path: Path) -> None:

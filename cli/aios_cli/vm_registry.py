@@ -9,6 +9,32 @@ DEFAULT_SYSTEM_PROMPT = (
     "No filler, no pleasantries, no unsolicited follow-ups, suggestions, or offers to help. "
     "Do not lecture."
 )
+SYSTEM_PROMPT_AUTO = "__role__"
+
+_COORDINATOR_SYSTEM_PROMPT = (
+    "Reply in the user's language (even after English tool outputs). "
+    "Be direct, concise, no filler or unsolicited offers. "
+    "When delegating via ask_vm, always pass files=[...] or full code. "
+    "Summarize the final result and created file paths."
+)
+_CODER_SYSTEM_PROMPT = (
+    "Be direct and concise. Write clean, defensive code handling edge cases "
+    "(bool/float in int functions, math.isqrt, bounds, empty inputs) "
+    "and accompanying pytest tests in scratch/ when asked."
+)
+_ARCHITECT_SYSTEM_PROMPT = (
+    "Act as a skeptical senior reviewer. Explicitly check type errors "
+    "(bool subclass of int), precision/overflow (int(n**0.5) vs math.isqrt), "
+    "edge cases, complexity, and missing tests; never rubber-stamp buggy code."
+)
+
+_VM_SHORT_TAGS: dict[int, str] = {
+    250: "fast",
+    252: "chat",
+    253: "coder",
+    254: "next",
+    255: "superman",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +49,7 @@ class VmProfile:
     mode_group: str
     approx_ram_gb: float
     ctx_max: int = 40960
+    default_system_prompt: str = DEFAULT_SYSTEM_PROMPT
 
 
 VM_PROFILES: tuple[VmProfile, ...] = (
@@ -45,6 +72,7 @@ VM_PROFILES: tuple[VmProfile, ...] = (
         mode_group="trio",
         approx_ram_gb=24.5,
         ctx_max=40960,
+        default_system_prompt=_COORDINATOR_SYSTEM_PROMPT,
     ),
     VmProfile(
         vmid=253,
@@ -55,6 +83,7 @@ VM_PROFILES: tuple[VmProfile, ...] = (
         mode_group="trio",
         approx_ram_gb=24.5,
         ctx_max=40960,
+        default_system_prompt=_CODER_SYSTEM_PROMPT,
     ),
     VmProfile(
         vmid=254,
@@ -65,6 +94,7 @@ VM_PROFILES: tuple[VmProfile, ...] = (
         mode_group="trio",
         approx_ram_gb=52.0,
         ctx_max=40960,
+        default_system_prompt=_ARCHITECT_SYSTEM_PROMPT,
     ),
     VmProfile(
         vmid=255,
@@ -92,6 +122,17 @@ for _profile in VM_PROFILES:
 def get_vm_profile(vmid: int) -> VmProfile | None:
     """Return the `VmProfile` for `vmid`, or `None` if unregistered."""
     return VM_REGISTRY.get(vmid)
+
+
+def get_default_system_prompt(vmid: int) -> str:
+    """Return the role-tailored default system prompt for `vmid`."""
+    profile = VM_REGISTRY.get(vmid)
+    return profile.default_system_prompt if profile is not None else DEFAULT_SYSTEM_PROMPT
+
+
+def get_vm_short_tag(vmid: int) -> str:
+    """Return a short human-readable routing tag for `vmid`."""
+    return _VM_SHORT_TAGS.get(vmid, str(vmid))
 
 
 def list_vm_profiles() -> list[VmProfile]:

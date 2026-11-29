@@ -16,6 +16,17 @@ _CLOSED_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _CODE_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)(?:```|\Z)", re.DOTALL)
 _CLOSED_SHORTCODE_RE = re.compile(r":[a-z0-9_+-]+:")
 _PARTIAL_SHORTCODE_RE = re.compile(r":[a-z0-9_+-]{0,24}$")
+_CLOSED_TOOL_CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
+_UNCLOSED_TOOL_CALL_RE = re.compile(r"<tool_call>.*$", re.DOTALL)
+
+
+def is_pure_tool_call_text(text: str) -> bool:
+    """Return True if `text` is non-empty and consists solely of `<tool_call>` blocks."""
+    if not text or not text.strip():
+        return False
+    stripped = _CLOSED_TOOL_CALL_RE.sub("", text)
+    stripped = _UNCLOSED_TOOL_CALL_RE.sub("", stripped)
+    return stripped.strip() == ""
 
 
 def split_think_and_answer(text: str) -> tuple[str, str, bool]:

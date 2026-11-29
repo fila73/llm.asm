@@ -81,8 +81,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     "ask_vm": ToolSpec(
         name="ask_vm",
-        signature="ask_vm(target, prompt)",
-        description="Query a peer AIOS VM (coder, chat, next, superman) for a sub-task.",
+        signature="ask_vm(target, prompt, files=None)",
+        description="Query a peer AIOS VM (coder, chat, next, superman) for a sub-task (optional files list).",
         mutating=False,
     ),
     "ask_coder": ToolSpec(
@@ -109,6 +109,9 @@ _ARG_ALIASES: dict[str, str] = {
     "question": "prompt",
     "task": "prompt",
     "message": "prompt",
+    "paths": "files",
+    "file_list": "files",
+    "file_paths": "files",
 }
 
 _FENCE_BLOCK_RE = re.compile(
@@ -352,11 +355,13 @@ class ToolExecutor:
         max_result_bytes: int = 760,
         peer_query_fn: Callable[[str, str], str] | None = None,
         scratch_root: Path | None = None,
+        max_peer_prompt_bytes: int = 850,
     ) -> None:
         self.cwd: Path = (cwd or Path.cwd()).resolve()
         self.scratch_root: Path = (scratch_root or (self.cwd / "scratch")).resolve()
         self.max_result_bytes = max_result_bytes
         self.peer_query_fn = peer_query_fn
+        self.max_peer_prompt_bytes = max_peer_prompt_bytes
 
     def is_in_scratch(self, path: str | Path) -> bool:
         """Return True iff `path` resolves strictly inside `self.scratch_root`."""
@@ -654,7 +659,31 @@ class ToolExecutor:
             truncated=truncated,
         )
 
-    def ask_vm(self, target: str, prompt: str) -> ToolResult:
+    def _resolve_peer_file(self, raw_path: str) -> tuple[Path | None, str | None]:
+        """Resolve a file path strictly inside `cwd` or `scratch_root` for peer delegation."""
+        spec = raw_path.strip()
+        if not spec:
+            return None, "Empty file path"
+        candidate = Path(spec)
+        resolved = self.resolve_path(spec)
+        in_allowed = resolved.is_relative_to(self.cwd) or resolved.is_relative_to(self.scratch_root)
+        if (not in_allowed or not resolved.is_file()) and not candidate.is_absolute():
+            alt = (self.scratch_root / candidate).resolve()
+            if alt.is_relative_to(self.scratch_root) and alt.is_file():
+                resolved = alt
+                in_allowed = True
+        if not in_allowed:
+            return None, f"Refused: file path '{spec}' is outside workspace and scratch/"
+        if not resolved.is_file():
+            return None, f"File not found: {spec}"
+        return resolved, None
+
+    def ask_vm(
+        self,
+        target: str,
+        prompt: str,
+        files: list[str] | tuple[str, ...] | str | None = None,
+    ) -> ToolResult:
         """Ask a peer AIOS VM (`target`) a sub-question via `peer_query_fn`."""
         if not isinstance(target, str) or not target.strip():
             raise ValueError("Missing required 'target' argument")
@@ -666,7 +695,48 @@ class ToolExecutor:
                 ok=False,
                 output="Peer VM cooperation is disabled or unavailable",
             )
-        reply = self.peer_query_fn(target.strip(), prompt.strip())
+
+        file_specs: list[str] = []
+        if isinstance(files, str):
+            file_specs = [part.strip() for part in files.split(",") if part.strip()]
+        elif isinstance(files, (list, tuple)):
+            file_specs = [str(part).strip() for part in files if str(part).strip()]
+        elif files is not None:
+            return ToolResult(
+                name="ask_vm",
+                ok=False,
+                output="Invalid 'files' argument: expected list of paths or string",
+            )
+
+        file_blocks: list[str] = []
+        for spec in file_specs:
+            resolved, err = self._resolve_peer_file(spec)
+            if err is not None or resolved is None:
+                return ToolResult(name="ask_vm", ok=False, output=err or f"Invalid file: {spec}")
+            if resolved.is_relative_to(self.cwd):
+                display_path = resolved.relative_to(self.cwd).as_posix()
+            elif resolved.is_relative_to(self.scratch_root):
+                display_path = f"scratch/{resolved.relative_to(self.scratch_root).as_posix()}"
+            else:
+                display_path = resolved.name
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+            file_blocks.append(f"[file: {display_path}]\n{content}\n[/file]")
+
+        clean_prompt = prompt.strip()
+        if file_blocks:
+            files_text = "\n".join(file_blocks)
+            prompt_suffix = f"\n\n{clean_prompt}"
+            prompt_bytes = len(prompt_suffix.encode("utf-8"))
+            files_budget = max(0, self.max_peer_prompt_bytes - prompt_bytes)
+            if files_budget > 0:
+                capped_files, _ = truncate_utf8(files_text, files_budget)
+                combined_prompt = f"{capped_files}{prompt_suffix}"
+            else:
+                combined_prompt, _ = truncate_utf8(clean_prompt, self.max_peer_prompt_bytes)
+        else:
+            combined_prompt = clean_prompt
+
+        reply = self.peer_query_fn(target.strip(), combined_prompt)
         out, truncated = truncate_utf8(str(reply), self.max_result_bytes)
         return ToolResult(name="ask_vm", ok=True, output=out, truncated=truncated)
 
@@ -714,6 +784,7 @@ class ToolExecutor:
                 return self.ask_vm(
                     target=args.get("target", ""),
                     prompt=args.get("prompt", ""),
+                    files=args.get("files"),
                 )
             if call.name == "ask_coder":
                 return self.ask_coder(prompt=args.get("prompt", ""))

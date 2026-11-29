@@ -13,7 +13,7 @@ from .transport import (
     MockTransport,
     ProxmoxController,
 )
-from .vm_registry import DEFAULT_SYSTEM_PROMPT
+from .vm_registry import SYSTEM_PROMPT_AUTO
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,8 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--system",
-        default=DEFAULT_SYSTEM_PROMPT,
-        help="Initial system prompt synced to the active VM",
+        default=None,
+        help="Initial system prompt synced to the active VM (default: role-tailored per VM)",
     )
     parser.add_argument(
         "--no-system",
@@ -135,7 +135,12 @@ def main(argv: list[str] | None = None) -> int:
             timeout=max(5.0, args.timeout),
         )
     )
-    system_prompt = "" if args.no_system else args.system
+    if args.no_system:
+        system_prompt = ""
+    elif args.system is not None:
+        system_prompt = args.system
+    else:
+        system_prompt = SYSTEM_PROMPT_AUTO
     app = AiosReplApp(
         transport=transport,
         raw_mode=args.raw,
