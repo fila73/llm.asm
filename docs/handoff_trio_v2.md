@@ -1,7 +1,8 @@
 # Handoff — AIOS Trio v2 (`scratch/`, `/trio`, 16 KiB Serial, Superman Script Fix)
 
-**Baseline commit:** `79baf6d` (on branch `master`)  
-**Goal for next session:** Implement **Wave 1** + **Wave 2** cleanly using thin-coordinator + subagent delegation, local git commits per logical milestone, tests, and doc updates (`implementation_plan.md`, `jobs_done.md`, `README_CZ.md`, `README.md`, `nice_to_have.md`).
+**Baseline commit:** `37c430a` (on branch `master`)  
+**Completed so far:** **Wave 1.1** (`e9686aa`) + **Wave 1.2** (`37c430a`)  
+**Goal for next session:** Finish **Wave 1.3** (`/trio`) + **Wave 2** (16 KiB serial in OS + chunked relay + live `8+ KiB` & `/trio` verification + `deploy_superman_235b.sh` fix + root `.md` docs update) cleanly using thin-coordinator + subagent delegation and local git commits per logical milestone. *(Do **not** implement Wave 3 unless requested.)*
 
 ---
 
@@ -20,104 +21,89 @@
   - `VM 253` (`asm-llm-30b-coder`, running): `Qwen/Qwen3-Coder-30B-A3B-Instruct` (`16.34 GiB` `Q4_0` `.asmbin` v3, `8 GiB` RAM, `12` cores `2×6` NUMA 50/50, `ctx=40960`, `asm-llm-30b-os.iso`, boot `2084 ms`, `/bench` `5.77 / 5.46 tok/s`, idle CPU `4.0%`).
   - `VM 254` (`asm-llm-next-80b`, running): `Qwen/Qwen3-Next-80B-A3B-Instruct` (`42.22 GiB` `Q4_0` `.asmbin` v4 Gated DeltaNet + Gated Attention + 512-expert MoE + Shared Expert, `8 GiB` RAM `maxmem=64G`, `12` cores `2×6` NUMA 50/50, `ctx=40960`, `asm-llm-next-80b-os.iso`, boot `616 ms`, `/bench` `4.22 / 4.05 tok/s`, Czech chat `4.71 / 4.13 tok/s`, idle CPU `3.0%`).
   - `VM 255` (`asm-llm-235b-superman`): not yet provisioned (`missing` in `/mode status`).
-- **Build note for host:** `python3-numpy`, `nasm`, `xorriso`, `grub-*` are **not** installed directly on Proxmox host (`10.0.1.63`). When building ISOs or running `test_math.py` / `verify_*_ref.py`, provision temporary Debian 12 `CT 251` from cached `local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst` (`--unprivileged 0`, `--mp0 /mnt/aios-models,mp=/mnt/aios-models`) and `pct destroy 251 --purge` when done.
+- **Build note for host:** `python3-numpy`, `python3-requests`, `nasm`, `xorriso`, `grub-*` are **not** installed directly on Proxmox host (`10.0.1.63`). When building ISOs or running `test_math.py` / `verify_*_ref.py`, provision temporary Debian 12 `CT 251` from cached `local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst` (`--unprivileged 0`, `--mp0 /mnt/aios-models,mp=/mnt/aios-models`) and `pct destroy 251 --purge` when done.
 
 ### 1.2 Local Repo State
-- **Tests:** `cli\.venv\Scripts\python.exe -m pytest cli/tests` -> **`59 passed`** (`test_cli.py`, `test_tools.py`, `test_workflow.py`).
+- **Tests:** `cli\.venv\Scripts\python.exe -m pytest cli/tests` -> **`69 passed`** (`test_cli.py`, `test_tools.py`, `test_trio_v2.py`, `test_workflow.py`).
 - **Untracked files in repo root:** `haiku.txt` and `pokus.txt` — **DO NOT** delete or commit them.
 - **Key files:**
-  - `cli/aios_cli/`: `vm_registry.py`, `transport.py`, `tools.py`, `workflow.py`, `app.py`, `__main__.py`, `markdown_view.py`.
-  - `llm.asm/02-baremetal-os/`: `os_constants.inc`, `kernel.asm`, `boot.asm`, `drivers.asm`, `smp.asm`.
+  - `cli/aios_cli/`: `vm_registry.py`, `transport.py`, `scratch.py`, `tools.py`, `workflow.py`, `app.py`, `__main__.py`, `markdown_view.py`.
+  - `llm.asm/02-baremetal-os/`: `os_constants.inc`, `kernel.asm`, `boot.asm`, `drivers.asm`, `smp.asm`, `linker.ld`.
   - `llm.asm/shared/`: `constants.inc`, `math.asm`, `matmul.asm`, `threads.asm`, `tokenizer.asm`, `transformer.asm`.
-  - `scripts/deploy_superman_235b.sh`, `aios-wt.cmd`, `aios-wt.ps1`, `docs/qwen3_next_v4_spec.md`.
+  - `scripts/deploy_superman_235b.sh`, `llm.asm/scripts/export_moe_q4.py`, `aios-wt.cmd`, `aios-wt.ps1`, `docs/qwen3_next_v4_spec.md`.
+- **Root `.md` files:** `implementation_plan.md`, `jobs_done.md`, `README_CZ.md`, `README.md`, `nice_to_have.md` exist (`PLUGIN_DEV.md` does not exist).
+
+### 1.3 Verified Pitfalls (Already Researched — Do Not Re-Discover)
+- **`MAX_PROMPT_TOKENS` vs `LINE_BUF_SIZE`:** `llm.asm/shared/tokenizer.asm:36-38` (`tok_encode_bpe`) maps 1 raw UTF-8 byte -> 1 base `uint32` token ID in-place before BPE merges, clamping raw byte length to `MAX_PROMPT_TOKENS` (`shared/constants.inc:130`, currently `8192`). Raising `LINE_BUF_SIZE` to `16384` **requires** raising `MAX_PROMPT_TOKENS` to `20480` (or `>= 16448`), otherwise prompts > ~8180 B are silently truncated.
+- **UART per-byte VGA cursor VMEXITs:** `llm.asm/02-baremetal-os/drivers.asm:494-579` (`console_readline`) calls `console_putc` -> `vga_update_cursor` (4 CRTC `out` VMEXITs) on every received byte (~65k VMEXITs for 16 KiB). Deferring `vga_update_cursor` until RX FIFO is empty (before `bsp_idle_wait`) and on `\r`/`\n`/BS avoids slowdown while preserving serial echo.
+- **OS `.bss` & memory map:** Raising `LINE_BUF_SIZE` (`1024 -> 16384`) and `MAX_PROMPT_TOKENS` (`8192 -> 20480`) adds `< 70 KiB` total; no stack, Multiboot, or page-table limit is hit (`runtime.asm` computes `min_floor` dynamically from `_kernel_end`).
+- **`transport.py` & `app.py` test invariants:**
+  - `test_cli.py:516-518` asserts exact substrings `"idle_deadline = time.monotonic() + idle_timeout"` and `"total_deadline = now + max_total_timeout"` in `_build_remote_relay_script(...)`.
+  - `test_cli.py:454-474` (`test_bottom_toolbar_right_aligns_cwd_and_truncates`) asserts exact character widths `250`/`150` — keep `left_plain` and `left_html` in `_bottom_toolbar` strictly synchronized when updating `1023` -> `SERIAL_MAX_BYTES`.
+  - `AiosReplApp.__init__(..., system_prompt=None)` must keep `None` as default so existing unit tests do not get extra `/system` lines in `sent_lines[0]`.
+- **`deploy_superman_235b.sh` KV-cache RAM & exporter deps:**
+  - `Qwen3-235B-A22B` has `94` layers (`kv_dim=512`), needing `7.34 GiB` for FP16 KV-cache at `ctx=40960`. With `--memory 8192`, QEMU's above-4G contiguous E820 region is only `5 GiB` (`OOM`). Use `--memory 12288` (`6144` MiB per NUMA node -> `9 GiB` contiguous above 4G, safely below NVDIMM `addr=0x400000000` at 16 GiB).
+  - `export_moe_q4.py` uses `--output` or `--out` (`--out` preferred), `--tmp-dir`, and imports both `numpy` and `requests` (missing on Proxmox host -> use `CT 251` fallback).
+- **`ToolExecutor.run_pytest`:** Runs with `cwd=target_dir` and `PYTHONPATH=target_dir` so `from solution import ...` in `test_solution.py` works inside `scratch/<run>/`.
 
 ---
 
-## 2. Wave 1 — `aios-cli` Shared `scratch/`, Upgraded Cooperation, Role Prompts, `/trio` & Clean UI
+## 2. Completed Work (Wave 1.1 + Wave 1.2)
 
-*(Pure Python/CLI work — no VM restarts required.)*
-
-1. **Shared `scratch/` Workspace & Clickable Links (`cli/aios_cli/scratch.py`, `.gitignore`, `tools.py`, `app.py`):**
-   - Add `scratch/` to `.gitignore`.
-   - Create `<repo>/scratch/` management (`ScratchManager`):
-     - Per-task run directory `scratch/YYYYMMDD_HHMMSS_<slug>/` (plus `scratch/notes.md` for persistent cross-`/clear` notes).
-     - CLI commands: `/scratch [list|path|clean]` and `/notes [show|add <text>|clear]`.
-   - **Scoped Auto-Approve:**
-     - `write_file` targeting a path strictly resolved inside `scratch/` (check `.resolve().is_relative_to(scratch_root)`!) runs **without `[y/N/a]` prompt**. Outside `scratch/`, keep `[y/N/a]`.
-     - Add safe non-arbitrary tool `run_pytest(path=".")`: runs `sys.executable -m pytest` ONLY on paths strictly inside `scratch/` with timeout (e.g. `15s`) and capped output; NEVER auto-approve arbitrary `powershell`.
-   - **Clickable Terminal Links:**
-     - Print Rich OSC 8 hyperlinks (`[link=file:///...]` with forward slashes) in terminal output for created/reviewed files in `scratch/`.
-
-2. **Upgraded `ask_vm` & Bounded Peer Tool Loop (`tools.py`, `app.py`):**
-   - Extend `ask_vm(target, prompt, files=None)`:
-     - When `files` (list of relative paths inside `scratch/` or `cwd`) is provided, CLI automatically reads and prepends their contents (capped safely within serial line limits) to the peer prompt so `252` never forgets to pass the code to `254` (`next`).
-   - Bounded peer tool loop when calling `coder` (`253`) via `ask_vm`:
-     - Allow `coder` up to `max_peer_tool_steps = 3` within `scratch/` (`write_file`, `read_file`, `run_pytest`), **explicitly excluding `ask_vm` / `ask_coder` / `powershell`** (prevents recursive VM loops!).
-
-3. **Role-Specific System Prompts (`cli/aios_cli/vm_registry.py`, `app.py`):**
-   - Replace/augment single `DEFAULT_SYSTEM_PROMPT` with role-tailored defaults per `VmProfile` (still overridable by `--system`, `--no-system`, and `/system`):
-     - **VM `252` (`general` / Coordinator):** Reply in the user's language (even after English tool outputs), be concise and non-pushy, when delegating via `ask_vm` always pass `files=[...]` or full code, summarize final result + file paths.
-     - **VM `253` (`coder`):** Write clean, defensive code handling edge cases (types like `bool`/`float`, `math.isqrt`, bounds) and write accompanying `pytest` tests in `scratch/` when asked.
-     - **VM `254` (`architect` / Reviewer):** Act as a skeptical senior reviewer — explicitly check type errors (`bool` in Python `int` functions), precision/overflow (`int(n**0.5)` vs `math.isqrt`), edge cases, complexity, and missing tests instead of rubber-stamping.
-
-4. **Deterministic `/trio <task>` Pipeline (`cli/aios_cli/trio.py` or `workflow.py` + `app.py`):**
-   - Add `/trio <task>` REPL command (and optional `--trio <task>` CLI flag):
-     1. Create `scratch/<timestamp>_<slug>/`.
-     2. Send task to **VM `254` (`next`)** -> write concise spec & edge cases to `spec.md`.
-     3. Send spec + task to **VM `253` (`coder`)** (with bounded `scratch/` tool loop or structured extraction) -> produce `solution.py` & `test_solution.py` inside the run folder.
-     4. Run local `pytest` in Python (`0` LLM tokens); if tests fail, send traceback back to **VM `253`** (max `2` fix iterations) and re-run `pytest`.
-     5. Send `solution.py` + `test_solution.py` + pytest summary to **VM `254` (`next`)** for critical code review -> write `review.md` (if critical bugs found, optional 1 fix pass on `253` + `pytest`).
-     6. Print concise summary in Czech + clickable `file:///` links to `spec.md`, `solution.py`, `test_solution.py`, and `review.md`.
-
-5. **Cleaner Terminal Rendering (`app.py`, `markdown_view.py`):**
-   - Suppress the redundant `─── Markdown ───` post-render block when the streamed assistant turn only contains `<tool_call>...</tool_call>` (currently raw `<tool_call>` + `─── Markdown ───` + `🔧 Tool Call` box renders it 3 times).
-   - Add clear directional routing headers when invoking peer VMs (`🤖 252 → 253 (coder)`, `🤖 252 → 254 (next)`).
-
-6. **Verification for Wave 1:**
-   - Unit tests in `cli/tests/` for `scratch/`, scoped auto-approve, `run_pytest` path sandbox, `ask_vm(..., files=...)`, role prompts, `/trio` pipeline (with `MockTransport`), and suppressed duplicate markdown on pure `<tool_call>`.
-   - Live test against running `252` + `253` + `254` via `/trio` on a real task (e.g. `is_prime` or LRU cache) verifying `scratch/` artifacts + passing `pytest`.
-   - Commit Wave 1 to local git.
+- **DONE — Wave 1.1 (`e9686aa`):** Shared `scratch/` workspace & sandboxed `run_pytest`:
+  - `.gitignore` ignores `scratch/`.
+  - `cli/aios_cli/scratch.py`: `ScratchManager` (lazy `scratch/`, `YYYYMMDD_HHMMSS_<slug>/` runs, `is_inside_scratch`, `clean`, persistent `notes.md`) and `file_link_markup()` (Rich OSC 8 `file:///` links).
+  - `cli/aios_cli/tools.py`: `run_pytest(path=".")` strictly sandboxed inside `scratch/` (`shell=False`, `timeout=15`, `PYTHONPATH` set); `build_tool_primer()` remains single-line `292 B <= 315 B`.
+  - `cli/aios_cli/app.py`: scoped auto-approve only for `write_file` inside `scratch/` (always prompts outside `scratch/` and for `powershell`), clickable links on scratch writes, `/scratch [list|path|clean [all]]`, `/notes [show|add <text>|clear]`.
+- **DONE — Wave 1.2 (`37c430a`):** Upgraded `ask_vm`, bounded coder peer loop, role prompts, and clean UI:
+  - `cli/aios_cli/vm_registry.py`: `SYSTEM_PROMPT_AUTO = "__role__"`, `VmProfile.default_system_prompt` (role-tailored prompts for `252` coordinator, `253` coder, `254` skeptical reviewer), `get_default_system_prompt(vmid)`, `get_vm_short_tag(vmid)`.
+  - `cli/aios_cli/__main__.py` & `app.py`: `--system` defaults to `None` -> `SYSTEM_PROMPT_AUTO` (per-VM role prompts synced on start, `/vm`, `/clear`, `query_peer_vm`; `/system default` restores role defaults).
+  - `cli/aios_cli/tools.py` & `app.py`: `ask_vm(target, prompt, files=None)` reads files from workspace/`scratch/` and prepends `[file: ...]` capped to `max_peer_prompt_bytes` (currently `850`, raise in Wave 2.2); bounded 3-step `scratch/`-sandboxed peer tool loop (`write_file`, `read_file`, `run_pytest`; excludes `ask_vm`, `ask_coder`, `powershell`) when delegating to `253` (`coder`); directional routing headers (`🤖 252 → 253 (coder)`).
+  - `cli/aios_cli/markdown_view.py` & `app.py`: `is_pure_tool_call_text()` suppresses redundant `─── Markdown ───` post-render block on pure `<tool_call>` turns.
 
 ---
 
-## 3. Wave 2 — 16 KiB Serial Input in Bare-Metal OS + `deploy_superman_235b.sh` Fix
+## 3. Remaining Work (Execute Next)
 
-1. **16 KiB Serial Line Buffer in Bare-Metal OS (`llm.asm/02-baremetal-os/os_constants.inc`, `kernel.asm`):**
-   - Inspect `LINE_BUF_SIZE` in `os_constants.inc` (currently `1024`), `console_readline` in `drivers.asm`/`kernel.asm`, and `.bss` layout (`g_line_buf`).
-   - Increase `LINE_BUF_SIZE` to `16384` (16 KiB). Keep `MAX_PROMPT_TOKENS` (`8192`) safe against overflow.
-   - Build in temporary `CT 251` (`AVX1=1 FAST_Q8=1`), run `objdump -d` ISA audit (`0` AVX2/FMA), `test_math.py`, `verify_moe_ref.py`, `verify_qwen3_next_ref.py`.
-   - Rebuild and deploy thin ISOs:
-     - `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`MODEL=none CMDLINE='ctx=40960 max_tokens=2048' OS_THINK=1`)
-     - `/var/lib/vz/template/iso/asm-llm-next-80b-os.iso` (`MODEL=none CMDLINE='ctx=40960 max_tokens=2048' OS_THINK=1`)
-     - *(Optionally `/var/lib/vz/template/iso/asm-llm-os.iso` as well if keeping `250` in sync.)*
+### 3.1 Wave 1.3 — Deterministic `/trio <task>` Pipeline (`cli/aios_cli/trio.py`, `app.py`, `__main__.py`)
+1. Create `cli/aios_cli/trio.py` (`TrioPipeline`, `TrioRunResult`, `extract_python_files_from_response`, `review_has_critical_issues`):
+   - Create `scratch/YYYYMMDD_HHMMSS_<slug>/`, `/clear` + sync role `/system` on `254` and `253`.
+   - Step 1 (`254` `next`): write concise `spec.md` + edge cases.
+   - Step 2 (`253` `coder` with bounded `scratch/` tool loop): produce `solution.py` & `test_solution.py` in run dir (with fallback extraction from fenced/labeled blocks if model doesn't emit `write_file`).
+   - Step 3 (local `pytest` via `tool_executor.run_pytest`, `0` LLM tokens): if failing, send traceback + code back to `253` (max `2` fix iterations) and re-run `pytest`.
+   - Step 4 (`254` `next`): critical code review of `solution.py` + `test_solution.py` + pytest summary -> write `review.md` (if critical bugs found, 1 fix pass on `253` + re-run `pytest`).
+   - Step 5: Print concise Czech summary + clickable `file_link_markup(...)` links to `spec.md`, `solution.py`, `test_solution.py`, `review.md`.
+2. Wire `/trio <task>` in `app.py` (`LOCAL_COMMANDS`, `/help`, `handle_input`, `run_trio`) and `--trio <task>` in `__main__.py`.
+3. Add `MockTransport` unit tests in `cli/tests/test_trio_v2.py` (happy path, pytest fail->fix->pass, critical review->fix, `--trio`), run `pytest cli/tests`, commit locally.
 
-2. **Chunked Paced Serial Relay in `cli/aios_cli/transport.py`:**
-   - Update `prepare_serial_line(..., max_bytes=16383)` (keep default or parameter clean for existing unit tests!).
-   - In `_build_remote_relay_script`, send long payloads in small chunks (e.g. `64 B` per chunk, reading/draining echoed bytes between chunks via `select`) instead of `sock.sendall(payload + b"\n")` in one burst, so QEMU's emulated 16-byte 16550 UART FIFO cannot drop characters on 4–16 KiB prompts!
-   - Restart VMs `252`, `253`, `254` (`qm stop` then `qm start --timeout 300`), verify `numa_maps` 50/50 split, idle CPU `<5%`, and live-test sending an `~8 KiB` prompt without dropped characters.
+### 3.2 Wave 2.1 — 16 KiB Serial Input in Bare-Metal OS + ISO Build/Deploy via `CT 251`
+1. Edit `llm.asm/02-baremetal-os/os_constants.inc:92` (`LINE_BUF_SIZE` `1024 -> 16384`), `llm.asm/shared/constants.inc:130` (`MAX_PROMPT_TOKENS` `8192 -> 20480`), and optionally defer per-byte `vga_update_cursor` in `llm.asm/02-baremetal-os/drivers.asm` (`console_readline`).
+2. Provision temporary Debian 12 `CT 251` on `10.0.1.63` (`--unprivileged 0 --memory 4096 --cores 4 --mp0 /mnt/aios-models,mp=/mnt/aios-models`), install `nasm binutils gcc make python3 python3-numpy python3-requests xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools`, sync `llm.asm/`.
+3. Build & verify in `CT 251`:
+   - `make AVX1=1 FAST_Q8=1 inference test-math os`
+   - `objdump -d` ISA audit on `build/asm-llm-os.elf` and `build/asm-llm` (`0` AVX2/FMA instructions).
+   - `python3 scripts/test_math.py`, `python3 scripts/verify_moe_ref.py --asm-bin build/asm-llm`, `python3 scripts/verify_qwen3_next_ref.py --asm-bin build/asm-llm`.
+   - Build both thin ISOs (`MODEL=none CMDLINE='ctx=40960 max_tokens=2048' OS_THINK=1`) and copy to `/var/lib/vz/template/iso/asm-llm-30b-os.iso` and `/var/lib/vz/template/iso/asm-llm-next-80b-os.iso`.
+4. **Destroy `CT 251 --purge`**, verify `pct list` clean, commit OS changes locally.
 
-3. **Fix `scripts/deploy_superman_235b.sh`:**
-   - Fix `--output` -> `--out`.
-   - Add `mkdir -p "${MOUNT_DIR}/.tmp"` and `--tmp-dir "${MOUNT_DIR}/.tmp"` (so shards don't fill 14 GiB `pve-root`).
-   - Switch VM `255` creation/update from `--ide2` to `--scsihw virtio-scsi-pci --scsi0 "${ISO_STORAGE},media=cdrom"` + `--boot order=scsi0` + `--balloon 0`.
-   - Handle missing `python3-numpy` on Proxmox host (`10.0.1.63`): either run export via a temporary Debian 12 CT (`pct` with `--mp0 ${MOUNT_DIR},mp=${MOUNT_DIR}`) or check/install/fail clearly, plus verify `bash -n scripts/deploy_superman_235b.sh` and dry-run arg check against `export_moe_q4.py --help`.
+### 3.3 Wave 2.2 — Chunked Paced Serial Relay, 16 KiB CLI Budget, VM Restart & Live Trio Verification
+1. `cli/aios_cli/transport.py`: add `SERIAL_MAX_BYTES = 16383`, default `prepare_serial_line(..., max_bytes=SERIAL_MAX_BYTES)`, send payload in `64 B` chunks with `select` echo draining between chunks in `_build_remote_relay_script` (preserving `idle_deadline = time.monotonic() + idle_timeout` and `total_deadline = now + max_total_timeout`).
+2. `cli/aios_cli/app.py`, `tools.py`, `trio.py`: switch hardcoded `1023` / `850` budgets to `SERIAL_MAX_BYTES` (`16383`, keeping `_bottom_toolbar` `left_plain`/`left_html` lengths synced).
+3. Add 16 KiB unit tests, run `pytest cli/tests`.
+4. Restart Trio VMs `252`, `253`, `254` sequentially (`qm stop` then `qm start --timeout 300`), verify `numa_maps` 50/50 split and idle CPU `<5%`.
+5. Run **live `8+ KiB` canary prompt test** (against `252`/`254`) and **live `/trio` test** (e.g. `is_prime(n)` against running `252`/`253`/`254`), verifying `scratch/` artifacts and passing `pytest`. Commit locally.
 
-4. **Cleanup & Docs:**
-   - Destroy temporary `CT 251 --purge`, verify clean Proxmox host (`qm list`, `pct list`, `free -h`).
-   - Run full `cli\.venv\Scripts\python.exe -m pytest cli/tests`.
-   - Update all 5 root markdown files (`implementation_plan.md`, `jobs_done.md`, `README_CZ.md`, `README.md`, `nice_to_have.md`) and commit.
+### 3.4 Wave 2.3 — Fix `scripts/deploy_superman_235b.sh` & Update Root Docs
+1. Fix `scripts/deploy_superman_235b.sh` (strictly LF): `--output` -> `--out`, `mkdir -p "${MOUNT_DIR}/.tmp"` + `--tmp-dir`, switch `--ide2` -> `--scsihw virtio-scsi-pci --scsi0 "${ISO_STORAGE},media=cdrom"` + `--boot order=scsi0` + `--balloon 0`, raise `--memory 12288` (`6144` MiB/node), add `CT 251` fallback with `EXIT` cleanup trap if `python3-numpy`/`requests` missing on host. Validate `bash -n` and `export_moe_q4.py --help`, update `test_deploy_superman_script_present_and_lf` in `cli/tests/test_cli.py`, commit.
+2. Update all 5 root `.md` files (`implementation_plan.md`, `jobs_done.md`, `README_CZ.md`, `README.md`, `nice_to_have.md`), run final `pytest cli/tests`, check `pct list` / `qm list` / `git status` (`haiku.txt`, `pokus.txt` untouched, `scratch/` ignored), commit.
 
 ---
 
-## 4. Optional Wave 3 (Later Iteration) — Batched `GEMM` Prefill in `llm.asm`
-
-- Only pursue after measuring real `/trio` prefill times in Wave 1+2.
-- Batch `B=8..16` prompt tokens across shared projections (`QKV`, `O`, `in_proj_qkvz`, `out_proj`, `router`) in `shared/matmul.asm` + `shared/transformer.asm` using AVX1 micro-kernels, preserving parity in `verify_moe_ref.py` and `verify_qwen3_next_ref.py` (Note: MoE routed experts still vary per token, so realistic net speedup is ~`1.5×–2.5×`).
+## 4. Optional Wave 3 (Do Not Implement Yet)
+- Batched `GEMM` prefill (`B=8..16`) in `shared/matmul.asm` + `shared/transformer.asm` — only after measuring real `/trio` prefill times in Wave 1+2.
 
 ---
 
 ## 5. Starter Prompt for Next Fresh Conversation
 
-Copy-paste this into a new chat:
-
-> Přečti `docs/handoff_trio_v2.md` a implementuj **Vlnu 1** a **Vlnu 2** podle tohoto handoffu (Vlnu 3 zatím nedělej). Drž se režimu tenkého koordinátora a subagentů, ukládej práci po malých logických commitech do lokálního gitu, průběžně testuj (včetně živého testu `/trio` a `8+ KiB` promptu na běžícím Triu `252`/`253`/`254`), ukliď po sobě dočasný `CT 251` a udrž aktuální všechny `.md` soubory.
+> Přečti `docs/handoff_trio_v2.md`. Wave 1.1 (`e9686aa`) a Wave 1.2 (`37c430a`) jsou hotové. Dokonči zbývající **Wave 1.3** (`/trio`) a celou **Vlnu 2** podle tohoto handoffu (Vlnu 3 zatím nedělej). Drž se režimu tenkého koordinátora a subagentů, ukládej práci po malých logických commitech do lokálního gitu, průběžně testuj (včetně živého testu `/trio` a `8+ KiB` promptu na běžícím Triu `252`/`253`/`254`), ukliď po sobě dočasný `CT 251` a udrž aktuální všechny `.md` soubory.
