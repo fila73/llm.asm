@@ -47,6 +47,7 @@ extern tp_shutdown
 extern tp_enter_idle
 extern tp_wake_all
 extern model_init
+extern model_reset_state
 extern transformer_forward
 extern tok_build_chat_prompt_sys
 extern tok_write_stdout
@@ -374,6 +375,7 @@ kernel_main:
 
 .do_clear:
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -413,12 +415,14 @@ kernel_main:
     mov     qword [rel opt_max_tok], 64
     mov     dword [rel opt_single_turn], 1
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     lea     rdi, [rel bench_prompt]
     xor     esi, esi
     call    run_inference
     mov     [rel opt_max_tok], r13
     mov     [rel opt_single_turn], r14d
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     jmp     .repl_loop
 
 .chk_help:
@@ -474,6 +478,7 @@ kernel_main:
 .sys_do_clear:
     mov     byte [rel g_sys_prompt_buf], 0
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -502,6 +507,7 @@ kernel_main:
 .sys_cpy_done:
     mov     byte [rdi + rcx], 0
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -694,6 +700,7 @@ run_inference:
     cmp     dword [rel opt_single_turn], 0
     je      .chk_ctx_room
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     jmp     .ctx_room_ok
 .chk_ctx_room:
     mov     rax, [rel g_chat_pos]
@@ -703,6 +710,7 @@ run_inference:
     cmp     rcx, [rbp + CTX_MAX_SEQ]
     jb      .ctx_room_ok
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
     mov     edi, 1
@@ -737,6 +745,8 @@ run_inference:
     mov     r14, [rbp + CTX_BUF_PROMPT]
 .prefill_lp:
     cmp     rbx, r12
+    jae     .prefill_done
+    cmp     r13, [rbp + CTX_MAX_SEQ]
     jae     .prefill_done
     mov     edi, [r14 + rbx*4]
     mov     rsi, r13
@@ -849,6 +859,7 @@ run_inference:
 
 .reset_chat_after:
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
 .after_kv_close:
 
     ; Optional GEN_TOKENS output for automated exact verification
@@ -1233,6 +1244,12 @@ print_boot_banner:
     mov     edi, 1
     mov     rsi, [rbx + CTX_MAX_SEQ]
     call    write_u64
+    test    qword [rbx + CTX_FLAGS], HDR_FLAG_HYBRID_DELTANET
+    jz      .ban_chk_moe
+    mov     edi, 1
+    lea     rsi, [rel ban_mod_deltanet]
+    call    write_cstr
+.ban_chk_moe:
     test    qword [rbx + CTX_FLAGS], HDR_FLAG_MOE
     jz      .ban_mod_nl
     mov     edi, 1
@@ -1676,6 +1693,7 @@ ban_q4:         db "Q4_0 ", 0
 ban_mib_hex:    db " MiB (0x", 0
 ban_mod_layers_sep: db "), ", 0
 ban_mod_ctx:    db "L, ctx=", 0
+ban_mod_deltanet: db " DeltaNet+Attn", 0
 ban_mod_moe:    db " MoE", 0
 ban_source:     db "  Source: ", 0
 ban_at_hex:     db " @ 0x", 0

@@ -32,6 +32,7 @@ extern tok_build_chat_prompt
 extern tok_write_stdout
 extern model_init
 extern model_free
+extern model_reset_state
 extern transformer_forward
 
 section .text
@@ -470,6 +471,7 @@ _start:
 
 .do_clear:
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     mov     edi, 2
     lea     rsi, [rel msg_chat_cleared]
     call    write_cstr
@@ -547,6 +549,7 @@ run_tokens:
     cmp     rcx, [rbp + CTX_MAX_SEQ]
     jb      .ctx_room_ok
     mov     qword [rel g_chat_pos], 0
+    call    model_reset_state
     mov     edi, 2
     lea     rsi, [rel msg_ctx_full]
     call    write_cstr
@@ -579,6 +582,8 @@ run_tokens:
     mov     r14, [rbp + CTX_BUF_PROMPT]
 .prefill_lp:
     cmp     rbx, r12
+    jae     .prefill_done
+    cmp     r13, [rbp + CTX_MAX_SEQ]
     jae     .prefill_done
     mov     edi, [r14 + rbx*4]          ; token_id
     mov     rsi, r13                    ; pos

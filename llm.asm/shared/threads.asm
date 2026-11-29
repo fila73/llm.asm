@@ -28,6 +28,7 @@ extern sys_mmap_anon
 extern matmul_q8_0_range
 extern matmul_q4_0_range
 extern matmul_f32_range
+extern deltanet_range
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -40,6 +41,7 @@ global tp_shutdown
 global tp_matmul_q8_0
 global tp_matmul_q4_0
 global tp_matmul_f32
+global tp_deltanet
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -221,6 +223,8 @@ tp_init:
     je      .run_q4
     cmp     eax, TP_JOB_F32
     je      .run_f32
+    cmp     eax, TP_JOB_DELTANET
+    je      .run_deltanet
 %if FAST_Q8
     cmp     eax, TP_JOB_GQA
     je      .run_attn
@@ -241,6 +245,11 @@ tp_init:
     mov     r8,  r14
     mov     r9,  r15
     call    matmul_f32_range
+    jmp     .job_done
+.run_deltanet:
+    mov     rcx, r14                    ; h0
+    mov     r8,  r15                    ; h1
+    call    deltanet_range
     jmp     .job_done
 %if FAST_Q8
 .run_attn:
@@ -363,6 +372,8 @@ tp_matmul_q8_0:
     je      .main_q4
     cmp     ecx, TP_JOB_F32
     je      .main_f32
+    cmp     ecx, TP_JOB_DELTANET
+    je      .main_deltanet
 %if FAST_Q8
     cmp     ecx, TP_JOB_GQA
     je      .main_attn
@@ -383,6 +394,11 @@ tp_matmul_q8_0:
     xor     r8d, r8d
     mov     r9,  rax
     call    matmul_f32_range
+    jmp     .wait_workers
+.main_deltanet:
+    xor     ecx, ecx                    ; h0 = 0
+    mov     r8,  rax                    ; h1
+    call    deltanet_range
     jmp     .wait_workers
 %if FAST_Q8
 .main_attn:
@@ -492,6 +508,32 @@ tp_matmul_f32:
     mov     rcx, r8                     ; K
     xor     r8d, r8d                    ; r0 = 0
     jmp     matmul_f32_range
+
+; ----------------------------------------------------------------------------
+; void tp_deltanet(uint64 rec_state_base, uint64 arg1, uint64 arg2, uint64 n_v_heads)
+; Dispatches Gated DeltaNet recurrence across the thread pool via TP_JOB_DELTANET.
+; ----------------------------------------------------------------------------
+tp_deltanet:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .dn_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_M], rcx
+    mov     dword [rel tp_job_type], TP_JOB_DELTANET
+    jmp     tp_matmul_q8_0.dispatch_common
+
+.dn_single:
+    mov     r8, rcx                     ; h1 = n_v_heads
+    xor     ecx, ecx                    ; h0 = 0
+    jmp     deltanet_range
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
