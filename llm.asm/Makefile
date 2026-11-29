@@ -13,6 +13,7 @@ DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
 RAM     ?= 2G
 CMDLINE ?=
+OS_THINK ?=
 
 # Stamp file tracks FAST_Q8 and AVX1 compile-time toggles so toggling rebuilds cleanly
 FAST_Q8_STAMP := $(BUILD)/.fast_q8_$(FAST_Q8)
@@ -48,7 +49,7 @@ P2_DIR     := 02-baremetal-os
 OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
-OS_ISO     := $(BUILD)/asm-llm-os.iso
+OS_ISO     ?= $(BUILD)/asm-llm-os.iso
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1_ONLY=$(AVX1) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
@@ -152,8 +153,10 @@ os-check: $(OS_ELF)
 	readelf -d $(OS_ELF) || true
 	wc -l $(P2_DIR)/*.asm $(P2_DIR)/*.inc $(P2_DIR)/linker.ld
 
+OS_CMDLINE = $(strip $(CMDLINE) $(if $(OS_THINK),think=$(OS_THINK)))
+
 os-iso: $(OS_ELF)
-	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(OS_CMDLINE)'
 
 NVDIMM_MAXMEM ?= 64G
 

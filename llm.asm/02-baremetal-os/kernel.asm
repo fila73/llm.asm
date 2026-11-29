@@ -48,7 +48,7 @@ extern tp_enter_idle
 extern tp_wake_all
 extern model_init
 extern transformer_forward
-extern tok_build_chat_prompt
+extern tok_build_chat_prompt_sys
 extern tok_write_stdout
 extern argmax_f32
 extern sample_top_p
@@ -98,6 +98,7 @@ kernel_main:
 
     ; Initialize default kernel options
     mov     byte [rel opt_prompt_buf], 0
+    mov     byte [rel g_sys_prompt_buf], 0
     mov     dword [rel opt_has_prompt], 0
     mov     qword [rel opt_max_tok], 2048
     mov     qword [rel opt_ctx_len], 2048
@@ -425,11 +426,93 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .chk_temp
+    jz      .chk_system
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+.chk_system:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_system]
+    call    str_prefix_cmd
+    test    rax, rax
+    jz      .chk_temp
+    mov     rbx, rax                    ; arg ptr
+    cmp     byte [rbx], 0
+    jne     .sys_chk_off
+    ; /system (no args): print current system prompt
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_cur]
+    call    write_cstr
+    lea     rsi, [rel g_sys_prompt_buf]
+    cmp     byte [rsi], 0
+    jne     .sys_print_val
+    lea     rsi, [rel msg_sys_none]
+.sys_print_val:
+    mov     edi, 1
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    jmp     .repl_loop
+.sys_chk_off:
+    mov     rdi, rbx
+    lea     rsi, [rel str_off]
+    call    str_eq
+    test    eax, eax
+    jnz     .sys_do_clear
+    mov     rdi, rbx
+    lea     rsi, [rel str_clear]
+    call    str_eq
+    test    eax, eax
+    jz      .sys_do_set
+.sys_do_clear:
+    mov     byte [rel g_sys_prompt_buf], 0
+    mov     qword [rel g_chat_pos], 0
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_cleared]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     edi, 1
+    mov     rsi, [rax + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_close_nl]
+    call    write_cstr
+    jmp     .repl_loop
+.sys_do_set:
+    lea     rdi, [rel g_sys_prompt_buf]
+    xor     ecx, ecx
+.sys_cpy_lp:
+    mov     al, [rbx + rcx]
+    test    al, al
+    jz      .sys_cpy_done
+    cmp     ecx, 1023
+    jae     .sys_cpy_done
+    mov     [rdi + rcx], al
+    inc     ecx
+    jmp     .sys_cpy_lp
+.sys_cpy_done:
+    mov     byte [rdi + rcx], 0
+    mov     qword [rel g_chat_pos], 0
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_set]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     edi, 1
+    mov     rsi, [rax + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_close_nl]
     call    write_cstr
     jmp     .repl_loop
 
@@ -586,15 +669,23 @@ run_inference:
     mov     [rel cur_show_ttft], esi
     mov     rbx, rdi
     call    tp_wake_all
-    mov     rdi, rbx
     lea     rbp, [rel g_ctx]
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
+.build_prompt:
+    mov     rdi, rbx
     mov     rsi, [rbp + CTX_BUF_PROMPT]
     mov     rdx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
-    call    tok_build_chat_prompt
+    xor     r9d, r9d
+    cmp     qword [rel g_chat_pos], 0
+    jne     .call_tok_sys
+    cmp     byte [rel g_sys_prompt_buf], 0
+    je      .call_tok_sys
+    lea     r9, [rel g_sys_prompt_buf]
+.call_tok_sys:
+    call    tok_build_chat_prompt_sys
     mov     r12, rax                    ; r12 = n_prompt
     test    r12, r12
     jz      .done
@@ -617,6 +708,8 @@ run_inference:
     mov     edi, 1
     lea     rsi, [rel msg_ctx_full]
     call    write_cstr
+    cmp     byte [rel g_sys_prompt_buf], 0
+    jne     .build_prompt
 .ctx_room_ok:
     mov     rax, [rbp + CTX_MAX_SEQ]
     cmp     r12, rax
@@ -1264,6 +1357,7 @@ read_cpu_brand:
 ; Multiboot Kernel Cmdline Parser
 ; Supports:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
+;   sys="text with spaces" (or sys='...' or sys=singleword)
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
 ;   print_tokens=0|1, temp=F, topp=F, seed=N
 ; ============================================================================
@@ -1367,7 +1461,7 @@ parse_cmdline:
     lea     rsi, [rel key_prompt]
     call    str_eq
     test    eax, eax
-    jz      .chk_max_tok
+    jz      .chk_sys
     ; Copy cmd_val_buf -> opt_prompt_buf
     lea     rsi, [rel cmd_val_buf]
     lea     rdi, [rel opt_prompt_buf]
@@ -1379,6 +1473,24 @@ parse_cmdline:
     test    al, al
     jnz     .cp_p
     mov     dword [rel opt_has_prompt], 1
+    jmp     .tok_lp
+
+.chk_sys:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_sys]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_max_tok
+    ; Copy cmd_val_buf -> g_sys_prompt_buf
+    lea     rsi, [rel cmd_val_buf]
+    lea     rdi, [rel g_sys_prompt_buf]
+.cp_sys:
+    mov     al, [rsi]
+    mov     [rdi], al
+    inc     rsi
+    inc     rdi
+    test    al, al
+    jnz     .cp_sys
     jmp     .tok_lp
 
 .chk_max_tok:
@@ -1572,10 +1684,14 @@ src_cmdline:    db "cmdline model_addr", 0
 src_nvdimm:     db "ACPI NFIT NVDIMM", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10
-                db "  Sampling: /temp [float], /topp [float], /seed [u64|random]", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/system, /clear, /think, /nothink, /bench, /halt)", 10
+                db "  Sampling: /temp [float], /topp [float], /seed [u64|random], /help", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
+msg_sys_cur:    db "[chat] system: ", 0
+msg_sys_none:   db "(none)", 0
+msg_sys_set:    db "[chat] system prompt set (ctx=0/", 0
+msg_sys_cleared: db "[chat] system prompt cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
@@ -1616,13 +1732,17 @@ cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
 cmd_help:       db "/help", 0
+cmd_system:     db "/system", 0
 cmd_temp:       db "/temp", 0
 cmd_topp:       db "/topp", 0
 cmd_seed:       db "/seed", 0
+str_off:        db "off", 0
+str_clear:      db "clear", 0
 str_random:     db "random", 0
 str_rand:       db "rand", 0
 
 key_prompt:       db "prompt", 0
+key_sys:          db "sys", 0
 key_max_tokens:   db "max_tokens", 0
 key_ctx:          db "ctx", 0
 key_threads:      db "threads", 0
@@ -1688,6 +1808,7 @@ cpu_brand_raw:    resb 64
 g_cpu_brand:      resb 64
 g_cmdline_buf:    resb CMDLINE_BUF_SIZE
 opt_prompt_buf:   resb CMDLINE_BUF_SIZE
+g_sys_prompt_buf: resb 1024
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE

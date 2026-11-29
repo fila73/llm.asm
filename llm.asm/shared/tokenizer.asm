@@ -18,6 +18,7 @@ section .text
 
 global tok_encode_bpe
 global tok_build_chat_prompt
+global tok_build_chat_prompt_sys
 global tok_write_stdout
 
 ; ----------------------------------------------------------------------------
@@ -144,28 +145,40 @@ tok_encode_bpe:
 ; uint64 tok_build_chat_prompt(const char *prompt, uint32 *out_toks,
 ;                              uint64 max_toks, int raw_mode, int think_mode)
 ; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode, r8 = think_mode
-; Returns total number of tokens written to out_toks.
+; Backwards-compatible wrapper with sys_prompt = NULL.
 ; ----------------------------------------------------------------------------
 tok_build_chat_prompt:
+    xor     r9d, r9d
+
+; ----------------------------------------------------------------------------
+; uint64 tok_build_chat_prompt_sys(const char *prompt, uint32 *out_toks,
+;                                  uint64 max_toks, int raw_mode,
+;                                  int think_mode, const char *sys_prompt)
+; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode,
+; r8 = think_mode, r9 = sys_prompt (nullable)
+; Returns total number of tokens written to out_toks.
+; ----------------------------------------------------------------------------
+tok_build_chat_prompt_sys:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15                         ; 5 pushes -> 16B aligned
+    push    r15
+    sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
 
     mov     r12, rdi                    ; prompt
     mov     r13, rsi                    ; out_toks
     mov     r14, rdx                    ; max_toks
-    mov     r15, rcx                    ; raw_mode
     mov     rbx, r8                     ; think_mode
+    mov     rbp, r9                     ; sys_prompt
 
-    mov     rdi, r12
-    call    str_len                     ; rax = prompt byte length
-
-    test    r15, r15
+    test    rcx, rcx
     jz      .chat_mode
 
     ; Raw mode: encode prompt directly without chat tags
+    mov     rdi, r12
+    call    str_len                     ; rax = prompt byte length
     mov     rdi, r12
     mov     rsi, rax
     mov     rdx, r13
@@ -174,43 +187,86 @@ tok_build_chat_prompt:
     jmp     .done
 
 .chat_mode:
-    ; Prefix: <|im_start|> user \n  (3 tokens)
-    mov     dword [r13 + 0], TOK_IM_START
-    mov     dword [r13 + 4], TOK_USER
-    mov     dword [r13 + 8], TOK_NL
+    xor     r15d, r15d                  ; cur = 0
 
-    ; Encode user message into out_toks + 3
+    ; Optional system prompt: <|im_start|> system \n <sys_prompt> <|im_end|> \n
+    test    rbp, rbp
+    jz      .user_turn
+    cmp     byte [rbp], 0
+    je      .user_turn
+    cmp     r14, 17                     ; need >= 5 (sys tags) + 12 (user+asst+think)
+    jb      .user_turn
+
+    mov     dword [r13 + r15*4 + 0], TOK_IM_START
+    mov     dword [r13 + r15*4 + 4], TOK_SYSTEM
+    mov     dword [r13 + r15*4 + 8], TOK_NL
+    add     r15, 3
+
+    mov     rdi, rbp
+    call    str_len
+    mov     rdi, rbp
+    mov     rsi, rax
+    lea     rdx, [r13 + r15*4]
+    mov     rcx, r14
+    sub     rcx, 17                     ; reserve 2 (sys end) + 12 (user+asst+think)
+    call    tok_encode_bpe
+    add     r15, rax
+
+    mov     dword [r13 + r15*4 + 0], TOK_IM_END
+    mov     dword [r13 + r15*4 + 4], TOK_NL
+    add     r15, 2
+
+.user_turn:
+    ; Ensure room for user prefix (3) + suffix (5) + think (4) = 12 tokens
+    mov     rcx, r14
+    sub     rcx, r15
+    cmp     rcx, 12
+    jb      .ret_cnt
+
+    ; Prefix: <|im_start|> user \n  (3 tokens)
+    mov     dword [r13 + r15*4 + 0], TOK_IM_START
+    mov     dword [r13 + r15*4 + 4], TOK_USER
+    mov     dword [r13 + r15*4 + 8], TOK_NL
+    add     r15, 3
+
+    ; Encode user message into out_toks + cur
+    mov     rdi, r12
+    call    str_len
     mov     rdi, r12
     mov     rsi, rax
-    lea     rdx, [r13 + 12]
-    lea     rcx, [r14 - 16]
+    lea     rdx, [r13 + r15*4]
+    mov     rcx, r14
+    sub     rcx, r15
+    sub     rcx, 9                      ; reserve 5 (suffix) + 4 (think block)
     call    tok_encode_bpe
-    lea     rcx, [rax + 3]              ; current count
+    add     r15, rax
 
     ; Suffix: <|im_end|> \n <|im_start|> assistant \n (5 tokens)
-    mov     dword [r13 + rcx*4 + 0],  TOK_IM_END
-    mov     dword [r13 + rcx*4 + 4],  TOK_NL
-    mov     dword [r13 + rcx*4 + 8],  TOK_IM_START
-    mov     dword [r13 + rcx*4 + 12], TOK_ASSISTANT
-    mov     dword [r13 + rcx*4 + 16], TOK_NL
-    add     rcx, 5
+    mov     dword [r13 + r15*4 + 0],  TOK_IM_END
+    mov     dword [r13 + r15*4 + 4],  TOK_NL
+    mov     dword [r13 + r15*4 + 8],  TOK_IM_START
+    mov     dword [r13 + r15*4 + 12], TOK_ASSISTANT
+    mov     dword [r13 + r15*4 + 16], TOK_NL
+    add     r15, 5
 
     ; If think_mode == 0, append empty think block: <think>\n\n</think>\n\n (4 tokens)
     test    rbx, rbx
     jnz     .ret_cnt
-    mov     dword [r13 + rcx*4 + 0],  TOK_THINK_START
-    mov     dword [r13 + rcx*4 + 4],  TOK_NL2
-    mov     dword [r13 + rcx*4 + 8],  TOK_THINK_END
-    mov     dword [r13 + rcx*4 + 12], TOK_NL2
-    add     rcx, 4
+    mov     dword [r13 + r15*4 + 0],  TOK_THINK_START
+    mov     dword [r13 + r15*4 + 4],  TOK_NL2
+    mov     dword [r13 + r15*4 + 8],  TOK_THINK_END
+    mov     dword [r13 + r15*4 + 12], TOK_NL2
+    add     r15, 4
 
 .ret_cnt:
-    mov     rax, rcx
+    mov     rax, r15
 .done:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 
