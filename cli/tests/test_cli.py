@@ -612,3 +612,70 @@ def test_font_setup_dynamic_repo_root_and_wt_profile(tmp_path: Path) -> None:
     )
     assert res2["wt_profile_status"] == "updated"
     assert res2["wt_backup_created"] is False
+
+
+def test_aios_wt_cmd_and_ps1_vmid_routing() -> None:
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows launcher test")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cmd_launcher = repo_root / "aios-wt.cmd"
+    ps1_launcher = repo_root / "aios-wt.ps1"
+    aios_ps1 = str((repo_root / "aios.ps1").resolve())
+    assert cmd_launcher.exists()
+    assert ps1_launcher.exists()
+
+    env = os.environ.copy()
+    env["AIOS_WT_DRY_RUN"] = "1"
+
+    def run_cmd(cli_args: list[str]) -> dict:
+        res = subprocess.run(
+            ["cmd.exe", "/c", str(cmd_launcher), *cli_args],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    default_payload = run_cmd([])
+    assert default_payload["args"] == ["--vmid", "252"]
+    assert default_payload["launcher"] == aios_ps1
+    assert default_payload["wt_args"][:2] == ["-p", "AIOS CLI"]
+    assert "-ExecutionPolicy" in default_payload["wt_args"]
+    assert "Bypass" in default_payload["wt_args"]
+    assert default_payload["wt_args"][-4:] == ["-File", aios_ps1, "--vmid", "252"]
+
+    for flag in ("--250", "-250", "/250"):
+        payload = run_cmd([flag])
+        assert payload["args"] == ["--vmid", "250"]
+
+    quoted_payload = run_cmd(["--250", "--once", "hello world"])
+    assert quoted_payload["args"] == ["--vmid", "250", "--once", "hello world"]
+
+    explicit_payload = run_cmd(["--vmid", "250"])
+    assert explicit_payload["args"] == ["--vmid", "250"]
+
+    ps51 = shutil.which("powershell.exe")
+    if ps51:
+        for cli_args, expected in (
+            ([], ["--vmid", "252"]),
+            (["--250"], ["--vmid", "250"]),
+        ):
+            res = subprocess.run(
+                [ps51, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_launcher), *cli_args],
+                cwd=str(repo_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(res.stdout.strip().splitlines()[-1])
+            assert payload["args"] == expected
+

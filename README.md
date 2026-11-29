@@ -50,20 +50,22 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
   - VM topology: 12 physical cores (`2 sockets × 6 cores`, `--numa 1`), 8 GiB RAM (`4096M` bound to Node 0 + `4096M` bound to Node 1), NVDIMM `nv0` at physical `0x400000000` (`memory-backend-file`, `host-nodes=0-1,policy=interleave,share=off,prealloc=on,prealloc-threads=12`), thin ISO `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `ctx=40960 think=0`).
   - Measured on VM `252`: boot `2073.91 ms` (`ctx=40960`, `Arena: 3846 MiB`; `308.15 ms` at `ctx=8192` / `Arena: 770 MiB`), `12/12` cores, `numa_maps` exact 50/50 split (`N0=2141184 N1=2141184`), **prefill `5.19–6.05 tok/s`, decode `4.93–5.28 tok/s`**, coherent Czech output & clean single-shot `<tool_call>` `write_file` execution via `aios-cli`.
   - Low-power `hlt` + APIC Timer (`2 ms`) / Broadcast Wake IPI (`0x40`) idle sleep (`4db95df`, deployed to both `asm-llm-30b-os.iso` and `asm-llm-os.iso`): drops VM `252` idle CPU from `~1188%` (`100%` per vCPU) to **`3.67%` total (`0.31%` per vCPU)** pre- and post-inference with lock-free spin preserved during generation (`5.28 tok/s` decode).
-- **CLI unit tests (`pytest cli/tests`):** `49 passed`.
+- **CLI unit tests (`pytest cli/tests`):** `51 passed`.
 
 ## How to Use VMs `250` & `252`
 - **Dedicated Rich CLI (`Obel Mono` + Multiline + Flicker-Free Streaming + Emoji):**
-  - Launch VM `252` (`Qwen3-30B-A3B` MoE):
+  - Launch in Windows Terminal with the **Obel Mono** profile (`AIOS CLI` — defaults to VM `252` / `Qwen3-30B-A3B` MoE, clickable via `aios-wt.cmd` or from a shell):
+    ```powershell
+    aios-wt.cmd              # double-click / cmd.exe / PowerShell -> VM 252
+    .\aios-wt.ps1            # same directly from PowerShell -> VM 252
+    aios-wt.cmd --250        # switch to VM 250 (also accepts -250, /250, or --vmid 250)
+    ```
+  - Launch VM `252` (`Qwen3-30B-A3B` MoE) directly in your current terminal:
     ```powershell
     .\aios-30b.ps1
     ```
     *(Calls `.\aios.ps1 --vmid 252`. On first run on a new PC, `aios.ps1` automatically creates `cli\.venv` using Python 3.11+, installs `aios-cli`, and installs the `Obel Mono` font + Windows Terminal `AIOS CLI` profile if missing — only passwordless SSH to `root@10.0.1.63` is needed beforehand.)*
-  - Launch VM `250` (`Qwen3-0.6B`) in Windows Terminal with the **Obel Mono** profile (`AIOS CLI`):
-    ```powershell
-    .\aios-wt.ps1
-    ```
-  - Or run directly in your current terminal:
+  - Launch VM `250` (`Qwen3-0.6B`) directly in your current terminal:
     ```powershell
     .\aios.ps1
     .\aios.ps1 --once "Explain CPU caches in 2 sentences :rocket:"

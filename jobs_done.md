@@ -89,3 +89,6 @@
 22. **Automatický bootstrap při prvním spuštění & přenositelnost (`aios.ps1`, `aios-wt.ps1`, `cli/aios_cli/font_setup.py`)**:
     - `aios.ps1` při chybějícím `cli\.venv` automaticky vyhledá Python >= 3.11, vytvoří virtualenv, nainstaluje `aios-cli` a při absenci `ObelMono*.ttf` spustí `aios_cli.font_setup` (nefatálně při offline selhání; kompatibilní s PowerShell 5.1 i 7).
     - `font_setup.py` dynamicky odvozuje kořen repozitáře (`_default_repo_root`) i dostupný shell (`pwsh.exe`/`powershell.exe`) místo pevných cest; přidán unit test (`50 passed` v `pytest cli/tests`) i izolovaný smoke test `aios-30b.ps1 --help` bez `.venv`.
+23. **Windows Terminal `.cmd` spouštěč & výchozí VM `252` (`aios-wt.cmd`, `aios-wt.ps1`)**:
+    - Vytvořen klikací spouštěč `aios-wt.cmd` (CRLF ASCII bez BOM, obchází `ExecutionPolicy` přes `-ExecutionPolicy Bypass`, preferuje `pwsh.exe` se zálohou na `powershell.exe`) volající `aios-wt.ps1`.
+    - `aios-wt.ps1` nyní výchozím nastavením spouští VM `252` (`--vmid 252`), přepíná na VM `250` přes `--250` / `-250` / `/250` (nebo explicitní `--vmid 250`), předává `-ExecutionPolicy Bypass` vnořenému `aios.ps1` a volá `wt.exe` přes `&` místo `Start-Process` (zachovává uvozovky kolem argumentů s mezerami); přidány unit testy (`51 passed` v `pytest cli/tests`).
