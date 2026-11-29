@@ -6,10 +6,19 @@
   - Nasazeno na VM `252` (`8 GiB` RAM + `16 728.00 MiB` NVDIMM pro `Qwen/Qwen3-30B-A3B` MoE `Q4_0`, plný nativní kontext `ctx=40960`).
 - [x] **2-socket NUMA paralelismus & `Q4_0` pro dual-socket Xeon E5-2420 v2 (Hotovo v `6bd359b`, `f7072b5`, `73df004`, `4db95df`):**
   - Na dual-socket serveru bylo `6` jader (1 socket) na VM `250` dříve rychlejší než `12` jader (`11.4–12.3 tok/s` vs `10.27 tok/s`) bez NUMA vazby a prokládání.
-  - S 2-socket NUMA topologií (`2 sockety × 6 jader`, `--numa 1`), Node-bound RAM (`4096M` + `4096M`) a prokládaným NVDIMM (`host-nodes=0-1,policy=interleave`, `numa_maps` 50/50) dosahuje `12/12` jader **`16.26 tok/s` decode / `22.12 tok/s` prefill** na `Qwen3-0.6B` NVDIMM a **`4.93–5.28 tok/s` decode / `5.19–6.05 tok/s` prefill** na `Qwen/Qwen3-30B-A3B` MoE `Q4_0` (VM `252`), přičemž v idle díky `hlt` + APIC IRQ/IPI (`4db95df`) klesá CPU na **`3.67 %` celkem (`0.31 %` na vCPU)**.
+  - S 2-socket NUMA topologií (`2 sockety × 6 jader`, `--numa 1`), Node-bound RAM (`4096M` + `4096M`) a prokládaným NVDIMM (`host-nodes=0-1,policy=interleave`, `numa_maps` 50/50) dosahuje `12/12` jader **`16.26 tok/s` decode / `22.12 tok/s` prefill** na `Qwen3-0.6B` NVDIMM a **`5.46 tok/s` decode / `6.46 tok/s` prefill** na `Qwen/Qwen3-30B-A3B-Instruct-2507` `Q4_0` (VM `252`), přičemž v idle díky `hlt` + APIC IRQ/IPI (`4db95df`) klesá CPU na **`3.0–4.0 %` celkem**.
+- [x] **Trio specializovaných VM (`Instruct-2507` `252`, `Coder-30B` `253`, `Qwen3-Next-80B` `254`) + nativní `/system` + multi-VM kooperace (Hotovo v `237cab8`, `c4a86aa`, `23bedf2`, `57a728b`, `dbb0600`, `c9c7605`):**
+  - `.asmbin` v4 s Gated DeltaNet (`36L`), Gated Full Attention (`12L`, `partial_rotary_factor=0.25`, `head_dim=256`), `512`-expertním MoE + `shared_expert` a `model_reset_state()` na `/clear`.
+  - Nativní `/system` prompt v bare-metal OS (`TOK_SYSTEM = 8948`) a v `aios-cli` (`DEFAULT_SYSTEM_PROMPT`, `--system` / `--no-system` / `/system`), `/vm`, `@<alias>`, `ask_vm` / `ask_coder`, `/delegate`, `/review` a `/mode [status|trio|superman]`.
+- [ ] **Spuštění nasazení `VM 255` (`Qwen/Qwen3-235B-A22B-Instruct-2507`, režim Superman):**
+  - Připravený host skript [scripts/deploy_superman_235b.sh](scripts/deploy_superman_235b.sh) a přepínač `/mode superman` v `aios-cli` už jsou v repozitáři; zbývá skript spustit na `10.0.1.63` (na thin poolu `jedna`), aby se vyexportoval `.asmbin` v3 a vytvořila `VM 255`.
+- [ ] **Batched `GEMM` prefill (volitelné):**
+  - Zrychlení zpracování dlouhých promptů (prefill) sdílením načtených vah přes více tokenů najednou místo sekvenčního `GEMV` po jednom tokenu.
+- [ ] **Boot a načítání z `VirtIO-blk` disku místo NVDIMM/ISO (volitelné):**
+  - Alternativní cesta pro modely nebo hosty bez NVDIMM mapování.
 - [ ] **Replikace vah po NUMA uzlech / pinning vláken na lokální socket (volitelné):**
   - Pokud by bylo potřeba dále snižovat QPI provoz nad rámec 50/50 interleaved NVDIMM (např. při menších hustých modelech nebo pro sdílené attention/router váhy).
 - [ ] **Upstream PR / fix pro `scripts/mkiso.sh` + `CRLF` ochranu:**
   - `.gitattributes` s `eol=lf` už chrání naše lokální repo při práci na Windows.
-- [ ] **Přepnutí `vm-250` / `vm-252` na `onboot: 1` (volitelné):**
-  - Pokud mají bare-metal LLM VM startovat automaticky po rebootu Proxmoxu, stačí spustit `qm set 250 --onboot 1` / `qm set 252 --onboot 1`.
+- [ ] **Přepnutí `vm-250` / `vm-252` / `vm-253` / `vm-254` na `onboot: 1` (volitelné):**
+  - Pokud mají bare-metal LLM VM startovat automaticky po rebootu Proxmoxu, stačí nastavit `qm set <vmid> --onboot 1`.
