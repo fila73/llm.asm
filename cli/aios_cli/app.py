@@ -27,6 +27,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .emoji_utils import EMOJI_MAP, expand_shortcodes, search_emojis
+from .scratch import ScratchManager, file_link_markup
 from .markdown_view import (
     AppendOnlyStreamRenderer,
     extract_code_blocks,
@@ -83,6 +84,8 @@ LOCAL_COMMANDS: dict[str, str] = {
     "/review": "Pošle poslední odpověď/kód ke kontrole jiné VM (/review [target])",
     "/mode": "Přepne skupinu VM na Proxmoxu (/mode [status|trio|superman])",
     "/cwd": "Zobrazí nebo změní pracovní adresář nástrojů (/cwd [cesta])",
+    "/scratch": "Správa sdíleného scratch/ prostoru (/scratch [list|path|clean [all]])",
+    "/notes": "Sdílené poznámky v scratch/notes.md (/notes [show|add <text>|clear])",
     "/ps": "Spustí PowerShell (/ps <cmd>, /ps! <cmd> pošle výsledek modelu)",
     "/read": "Načte a zobrazí lokální soubor v panelu (/read <cesta>)",
     "/raw": "Přepne Markdown / RAW zobrazení",
@@ -347,7 +350,13 @@ class AiosReplApp:
         self.max_tool_steps = max_tool_steps
         self.workflow_mode = workflow_mode
         self.max_retries = max(1, max_retries)
-        self.tool_executor = ToolExecutor(cwd=cwd, peer_query_fn=self._tool_peer_query)
+        self.cwd: Path = (cwd or Path.cwd()).resolve()
+        self.scratch = ScratchManager(self.cwd / "scratch")
+        self.tool_executor = ToolExecutor(
+            cwd=self.cwd,
+            peer_query_fn=self._tool_peer_query,
+            scratch_root=self.scratch.root,
+        )
         self.tools_primed = False
         self.console = Console(no_color=no_color, highlight=not no_color)
 
@@ -743,8 +752,74 @@ class AiosReplApp:
         if not target.is_dir():
             self.console.print(f"[red]Adresář nenalezen: {target}[/red]")
             return
+        self.cwd = target
         self.tool_executor.cwd = target
+        self.scratch = ScratchManager(self.cwd / "scratch")
+        self.tool_executor.scratch_root = self.scratch.root
         self.console.print(f"[green]CWD nastaven na: {target}[/green]")
+
+    def _handle_scratch_command(self, arg: str) -> None:
+        parts = arg.strip().split(maxsplit=1)
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in {"", "list"}:
+            runs = self.scratch.list_runs()
+            if not runs:
+                self.console.print(f"[dim]Scratch je prázdný ({self.scratch.root}).[/dim]")
+                return
+            table = Table(title="Scratch běhy", border_style="cyan", show_lines=False)
+            table.add_column("Adresář", style="cyan")
+            table.add_column("Cesta", style="dim")
+            for run_dir in runs:
+                table.add_row(run_dir.name, file_link_markup(run_dir))
+            self.console.print(table)
+            return
+        if sub == "path":
+            self.console.print(
+                f"[cyan]Scratch:[/cyan] {self.scratch.root} ({file_link_markup(self.scratch.root, label='otevřít')})"
+            )
+            return
+        if sub == "clean":
+            keep_notes = "all" not in rest.lower().split()
+            removed = self.scratch.clean(keep_notes=keep_notes)
+            scope = "včetně notes.md" if not keep_notes else "notes.md zachovány"
+            self.console.print(f"[green]Scratch vyčištěn: odstraněno {removed} položek ({scope}).[/green]")
+            return
+        self.console.print("[yellow]Použití: /scratch [list|path|clean [all]][/yellow]")
+
+    def _handle_notes_command(self, arg: str) -> None:
+        parts = arg.strip().split(maxsplit=1)
+        sub = parts[0].lower() if parts else "show"
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in {"", "show"}:
+            content = self.scratch.read_notes()
+            if not content.strip():
+                self.console.print("[dim]Poznámky (notes.md) jsou zatím prázdné.[/dim]")
+                return
+            self.console.print(
+                Panel(
+                    Text(content.rstrip()),
+                    title=f"📝 notes.md ({file_link_markup(self.scratch.notes_path, label='soubor')})",
+                    title_align="left",
+                    border_style="cyan",
+                    padding=(0, 1),
+                )
+            )
+            return
+        if sub == "add":
+            if not rest:
+                self.console.print("[yellow]Použití: /notes add <text>[/yellow]")
+                return
+            notes_path = self.scratch.append_note(rest)
+            self.console.print(
+                f"[green]Poznámka uložena:[/green] {file_link_markup(notes_path)}"
+            )
+            return
+        if sub == "clear":
+            self.scratch.clear_notes()
+            self.console.print("[yellow]Poznámky (notes.md) vymazány.[/yellow]")
+            return
+        self.console.print("[yellow]Použití: /notes [show|add <text>|clear][/yellow]")
 
     def _handle_ps_command(self, cmd: str, arg: str) -> None:
         if not arg:
@@ -1008,7 +1083,11 @@ class AiosReplApp:
             self._print_tool_call(call)
 
             spec = TOOL_SPECS[call.name]
-            if spec.mutating and not self.auto_approve:
+            in_scratch_write = (
+                call.name == "write_file"
+                and self.tool_executor.is_in_scratch(str(call.arguments.get("path", "")))
+            )
+            if spec.mutating and not self.auto_approve and not in_scratch_write:
                 if self._confirm_tool_call(call, confirm_tool_fn=confirm_tool_fn):
                     res = self.tool_executor.execute(call)
                 else:
@@ -1018,6 +1097,11 @@ class AiosReplApp:
 
             attempt_tools.append((call, res))
             self._print_tool_result(res)
+            if res.ok and call.name == "write_file":
+                raw_path = str(call.arguments.get("path", "")).strip()
+                if raw_path and self.tool_executor.is_in_scratch(raw_path):
+                    written_path = self.tool_executor.resolve_path(raw_path)
+                    self.console.print(f"[dim]📄 {file_link_markup(written_path)}[/dim]")
             followup_prompt = format_tool_result_for_model(res)
             followup_line, _, _ = prepare_serial_line(followup_prompt)
             result, ans_txt, _ = self._stream_turn(
@@ -1268,6 +1352,14 @@ class AiosReplApp:
 
         if cmd == "/cwd":
             self._handle_cwd_command(arg)
+            return True
+
+        if cmd == "/scratch":
+            self._handle_scratch_command(arg)
+            return True
+
+        if cmd == "/notes":
+            self._handle_notes_command(arg)
             return True
 
         if cmd in {"/ps", "/ps!"}:

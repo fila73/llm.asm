@@ -8,4 +8,4 @@ __pycache__/
 cli/.venv/
 cli/*.egg-info/
 .pytest_cache/
-
+scratch/

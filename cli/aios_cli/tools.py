@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -65,6 +67,12 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         description="Count and show matching lines for a text/regex pattern in a file or directory.",
         mutating=False,
     ),
+    "run_pytest": ToolSpec(
+        name="run_pytest",
+        signature='run_pytest(path=".")',
+        description="Run pytest strictly inside scratch/.",
+        mutating=False,
+    ),
     "powershell": ToolSpec(
         name="powershell",
         signature="powershell(command, timeout=15)",
@@ -119,7 +127,7 @@ def build_tool_primer(include_coop: bool = True) -> str:
     coop_part = ", ask_vm(target,prompt) [coder|chat|next|superman]" if include_coop else ""
     return (
         "Local tools: read_file(path), write_file(path,content), list_dir(path), "
-        f"search_text(path,pattern), powershell(command){coop_part}. "
+        f"search_text(path,pattern), run_pytest(path), powershell(command){coop_part}. "
         'Call: <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
         "then wait for <tool_response>."
     )
@@ -343,10 +351,22 @@ class ToolExecutor:
         cwd: Path | None = None,
         max_result_bytes: int = 760,
         peer_query_fn: Callable[[str, str], str] | None = None,
+        scratch_root: Path | None = None,
     ) -> None:
         self.cwd: Path = (cwd or Path.cwd()).resolve()
+        self.scratch_root: Path = (scratch_root or (self.cwd / "scratch")).resolve()
         self.max_result_bytes = max_result_bytes
         self.peer_query_fn = peer_query_fn
+
+    def is_in_scratch(self, path: str | Path) -> bool:
+        """Return True iff `path` resolves strictly inside `self.scratch_root`."""
+        raw = str(path).strip() if path is not None else ""
+        if not raw:
+            return False
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = self.cwd / candidate
+        return candidate.resolve().is_relative_to(self.scratch_root)
 
     def resolve_path(self, path: str) -> Path:
         """Resolve `path` relative to `self.cwd` if not absolute."""
@@ -573,6 +593,67 @@ class ToolExecutor:
             truncated=truncated,
         )
 
+    def run_pytest(self, path: str | None = ".") -> ToolResult:
+        """Run pytest strictly inside `self.scratch_root`."""
+        raw = path.strip() if isinstance(path, str) else ""
+        if not raw or raw == ".":
+            target = self.scratch_root
+        else:
+            candidate = Path(raw)
+            target = self.resolve_path(raw)
+            if not target.is_relative_to(self.scratch_root) and not candidate.is_absolute():
+                alt = (self.scratch_root / candidate).resolve()
+                if alt.is_relative_to(self.scratch_root) and alt.exists():
+                    target = alt
+
+        if not target.is_relative_to(self.scratch_root):
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output=f"Refused: pytest path must be strictly inside {self.scratch_root}",
+            )
+
+        if not target.exists():
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output=f"Path not found: {target}",
+            )
+
+        run_cwd = target if target.is_dir() else target.parent
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{run_cwd}{os.pathsep}{existing_pp}" if existing_pp else str(run_cwd)
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "--tb=short", str(target)],
+                cwd=str(run_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output="pytest timed out after 15s",
+            )
+
+        parts = [part for part in (proc.stdout.strip(), proc.stderr.strip()) if part]
+        combined = "\n".join(parts) if parts else f"exit_code={proc.returncode}"
+        out, truncated = truncate_utf8(combined, self.max_result_bytes)
+        return ToolResult(
+            name="run_pytest",
+            ok=proc.returncode == 0,
+            output=out,
+            truncated=truncated,
+        )
+
     def ask_vm(self, target: str, prompt: str) -> ToolResult:
         """Ask a peer AIOS VM (`target`) a sub-question via `peer_query_fn`."""
         if not isinstance(target, str) or not target.strip():
@@ -622,6 +703,8 @@ class ToolExecutor:
                     path=args.get("path", "."),
                     pattern=args.get("pattern", ""),
                 )
+            if call.name == "run_pytest":
+                return self.run_pytest(path=args.get("path", "."))
             if call.name == "powershell":
                 return self.powershell(
                     command=args.get("command", ""),
