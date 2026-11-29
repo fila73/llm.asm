@@ -164,8 +164,11 @@ class ProxmoxController:
         return parse_free_mem_gb(out)
 
     def start_vm(self, vmid: int) -> None:
-        """Start a Proxmox VM via `qm start <vmid>`."""
-        self._ssh_run(["qm", "start", str(vmid)], timeout=max(30.0, self.timeout))
+        """Start a Proxmox VM via `qm start <vmid> --timeout 300`."""
+        self._ssh_run(
+            ["qm", "start", str(vmid), "--timeout", "300"],
+            timeout=max(310.0, self.timeout),
+        )
 
     def stop_vm(self, vmid: int, timeout_s: int = 30) -> None:
         """Stop a Proxmox VM via `qm stop <vmid>`."""

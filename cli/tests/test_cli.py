@@ -930,3 +930,23 @@ def test_deploy_superman_script_present_and_lf() -> None:
     assert "0x400000000" in text
     assert "asm-llm-30b-os.iso" in text
 
+
+def test_proxmox_controller_start_vm_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    from aios_cli.transport import ProxmoxController
+
+    calls: list[tuple[list[str], float | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, kwargs.get("timeout")))  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ctrl = ProxmoxController(host="10.0.1.63", user="root")
+    ctrl.start_vm(253)
+
+    assert len(calls) == 1
+    cmd, timeout = calls[0]
+    assert cmd[-5:] == ["qm", "start", "253", "--timeout", "300"]
+    assert timeout == 310.0
+
