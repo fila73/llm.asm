@@ -417,6 +417,7 @@ from aios_cli import __main__ as cli_main
 from aios_cli.trio import (
     TRIO_PROMPT_BYTES,
     extract_python_files_from_response,
+    parse_review_verdict,
     review_has_critical_issues,
 )
 
@@ -469,8 +470,10 @@ def test_trio_extract_files_and_review_verdict_helpers() -> None:
 
     assert review_has_critical_issues("VERDICT: CRITICAL\n- off by one")
     assert not review_has_critical_issues("VERDICT: OK\nNo critical issues.")
-    assert review_has_critical_issues("Critical: division by zero unhandled")
-    assert not review_has_critical_issues("No critical issues found; minor style nits.")
+    # No keyword-search fallback: without an explicit verdict line the state is "unknown".
+    assert not review_has_critical_issues("Critical: division by zero unhandled")
+    assert parse_review_verdict("Critical: division by zero unhandled") == "unknown"
+    assert parse_review_verdict("No critical issues found; minor style nits.") == "unknown"
 
 
 def test_trio_happy_path(tmp_path: Path) -> None:
@@ -539,7 +542,7 @@ def test_trio_critical_review_triggers_single_fix(tmp_path: Path) -> None:
     assert result.passed
     assert "b + a" in result.solution_path.read_text(encoding="utf-8")
     assert any("Reviewer found critical" in line for line in coder_peer.sent_lines)
-    assert "kritické chyby, opraveno" in buf.getvalue()
+    assert "oprava prošla testy, ale nebyla znovu zkontrolována" in buf.getvalue()
 
 
 def test_trio_cli_flag_runs_pipeline_and_exit_code(tmp_path: Path, monkeypatch) -> None:
@@ -625,3 +628,179 @@ def test_trio_review_prompt_contains_full_files_and_fits_budget(tmp_path: Path) 
     result.test_path.write_text("y = 2\n" * 4000, encoding="utf-8")
     TrioPipeline(app)._review(result)
     assert len(spec_peer.sent_lines[-1].encode("utf-8")) <= TRIO_PROMPT_BYTES
+
+
+# ---------------------------------------------------------------------------
+# Trust fixes: verdict parser, fallback extraction, empty replies, review-fix verification
+# ---------------------------------------------------------------------------
+
+
+def test_trio_verdict_parser_states() -> None:
+    assert parse_review_verdict("**VERDICT:** OK\nCritical issues: none.") == "ok"
+    assert parse_review_verdict("Verdikt: OK\nKritické chyby: žádné") == "ok"
+    assert parse_review_verdict("VERDICT: **OK**") == "ok"
+    assert parse_review_verdict("`verdict = critical`") == "critical"
+    assert parse_review_verdict("VERDIKT - CRITICAL") == "critical"
+    # Several verdict lines: the last one wins, in both directions.
+    assert parse_review_verdict("VERDICT: OK\nOn closer look the loop is wrong.\nVERDICT: CRITICAL") == "critical"
+    assert parse_review_verdict("VERDICT: CRITICAL\nActually fine.\nVERDICT: OK") == "ok"
+    assert parse_review_verdict("Looks fine. Critical issues: none.") == "unknown"
+    assert parse_review_verdict("") == "unknown"
+    assert not review_has_critical_issues("**VERDICT:** OK\nCritical issues: none.")
+
+
+def test_trio_fallback_extraction_rules() -> None:
+    from aios_cli.trio import _extract_blocks, _fallback_may_write
+
+    # Fence info string and first-line comment count as labels.
+    assert _extract_blocks("```python solution.py\ndef f(): return 1\n```")["solution.py"][1] is True
+    assert _extract_blocks("```python\n# test_solution.py\ndef test_f(): pass\n```")["test_solution.py"][1] is True
+    assert _extract_blocks("```python\nprint(1)\n```")["solution.py"][1] is False
+
+    existing = "def add(a, b):\n    return a + b\n\n\nclass K:\n    pass\n"
+    assert _fallback_may_write(None, "print(1)\n", False)  # new file
+    assert not _fallback_may_write(None, "def broken(:\n", True)  # never unparsable
+    assert not _fallback_may_write(existing, "print(add(1, 2))\n", False)
+    assert not _fallback_may_write(existing, "def add(a, b):\n    return 0\n", False)  # misses K
+    assert _fallback_may_write(existing, existing + "def extra(): pass\n", False)
+    assert _fallback_may_write(existing, "print('x')\n", True)  # labelled
+
+
+def _fix_pass_app(tmp_path: Path, fix_answer):
+    app, transport, buf = _make_test_app(tmp_path)
+    _prime(
+        app,
+        transport,
+        ["spec", "VERDICT: OK"],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_BAD),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Initial.",
+            fix_answer(rel),
+            "Still nothing.",
+        ],
+    )
+    return app, buf
+
+
+def test_trio_fix_pass_snippet_does_not_clobber_files(tmp_path: Path) -> None:
+    app, _ = _fix_pass_app(tmp_path, lambda rel: "Change it like this: ```python\nprint(add(1,2))\n```")
+    result = app.run_trio("add")
+    assert not result.passed
+    assert result.solution_path.read_text(encoding="utf-8") == _SOL_BAD
+    assert result.test_path.read_text(encoding="utf-8") == _TEST
+
+
+def test_trio_fix_pass_unparseable_block_not_written(tmp_path: Path) -> None:
+    app, _ = _fix_pass_app(
+        tmp_path, lambda rel: "### solution.py\n```python\ndef add(a, b:\n    return a + b\n```"
+    )
+    result = app.run_trio("add")
+    assert result.solution_path.read_text(encoding="utf-8") == _SOL_BAD
+
+
+def test_trio_fix_pass_test_file_protected_unless_labelled(tmp_path: Path) -> None:
+    weak_test = "from solution import add\n\n\ndef test_add():\n    assert True\n"
+    app, _ = _fix_pass_app(tmp_path, lambda rel: f"```python\n{weak_test}```")
+    result = app.run_trio("add")
+    assert result.test_path.read_text(encoding="utf-8") == _TEST  # unlabelled test block ignored
+
+
+def test_trio_fix_pass_labelled_block_replaces(tmp_path: Path) -> None:
+    app, _ = _fix_pass_app(tmp_path, lambda rel: f"### solution.py\n```python\n{_SOL_OK}```")
+    result = app.run_trio("add")
+    assert result.passed and result.pytest_fix_iterations == 1
+    assert result.solution_path.read_text(encoding="utf-8") == _SOL_OK
+
+
+def test_trio_empty_spec_twice_aborts(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    _spec, coder_peer = _prime(app, transport, ["", "   "], lambda rel: [])
+    result = app.run_trio("add")
+    assert not result.passed
+    assert result.errors and "prázdný spec" in result.errors[0]
+    assert not result.solution_path.exists()
+    assert not any("Task:" in line for line in coder_peer.sent_lines)
+    assert "Trio selhalo" in buf.getvalue()
+
+
+def test_trio_empty_spec_retry_succeeds(tmp_path: Path) -> None:
+    app, transport, _ = _make_test_app(tmp_path)
+    _prime(
+        app,
+        transport,
+        ["", "spec after retry", "VERDICT: OK"],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Done.",
+        ],
+    )
+    result = app.run_trio("add")
+    assert result.passed
+    assert "spec after retry" in result.spec_path.read_text(encoding="utf-8")
+
+
+def test_trio_empty_review_twice_means_not_performed(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    _spec, coder_peer = _prime(
+        app,
+        transport,
+        ["spec", "", ""],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Done.",
+        ],
+    )
+    result = app.run_trio("add")
+    assert result.passed  # exit code still follows pytest
+    assert result.review_verdict == "not_performed"
+    assert not result.review_critical and not result.review_fix_applied
+    assert "neproběhlo" in result.review_path.read_text(encoding="utf-8")
+    out = buf.getvalue()
+    assert "review neproběhlo" in out and "bez kritických chyb" not in out
+    assert not any("Reviewer found critical" in line for line in coder_peer.sent_lines)
+
+
+def test_trio_unknown_verdict_triggers_no_fix_and_prompt_asks_verdict_last(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    spec_peer, coder_peer = _prime(
+        app,
+        transport,
+        ["spec", "Critical issues: none, looks fine."],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Done.",
+        ],
+    )
+    result = app.run_trio("add")
+    assert result.review_verdict == "unknown" and not result.review_fix_applied
+    assert "verdikt nerozpoznán" in buf.getvalue()
+    assert not any("Reviewer found critical" in line for line in coder_peer.sent_lines)
+    prompt = spec_peer.sent_lines[-1]
+    assert "LAST line" in prompt and "'VERDICT: OK' or 'VERDICT: CRITICAL'" in prompt
+
+
+def test_trio_review_fix_breaking_tests_is_restored(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    _prime(
+        app,
+        transport,
+        ["spec", "The code is wrong.\nVERDICT: CRITICAL"],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Done.",
+            _write_call(rel, "solution.py", _SOL_BAD),
+            "Fixed (not really).",
+        ],
+    )
+    result = app.run_trio("add")
+    assert result.review_critical and result.review_fix_applied and not result.review_fix_kept
+    assert result.solution_path.read_text(encoding="utf-8") == _SOL_OK  # snapshot restored
+    assert result.passed  # re-run on restored files
+    out = buf.getvalue()
+    assert "oprava zahozena" in out and "zůstávají otevřené" in out
+    assert "opraveno" not in out

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,24 +31,20 @@ CODER_TOOL_STEPS = 3
 SOLUTION_NAME = "solution.py"
 TEST_NAME = "test_solution.py"
 
-_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)(?:```|\Z)", re.DOTALL)
+_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)([^\n`]*)\r?\n(.*?)(?:```|\Z)", re.DOTALL)
 _FILE_LABEL_RE = re.compile(r"(?<![\w])(test_solution|solution)\.py")
-_VERDICT_RE = re.compile(r"verdict\s*[:=-]\s*(critical|ok|pass)", re.IGNORECASE)
-_CRITICAL_WORD_RE = re.compile(r"\b(critical|blocker|kritick\w*)\b", re.IGNORECASE)
-_NEGATION_RE = re.compile(
-    r"\b(no|none|zero|without|not|0|žádn\w*|bez|nejsou|nenalezen\w*)\b[^.\n]{0,25}"
-    r"\b(critical|blocker|kritick\w*)\b",
-    re.IGNORECASE,
-)
+_VERDICT_RE = re.compile(r"^[\s>#-]*verdi(?:ct|kt)\s*[:=-]\s*(critical|ok)\b", re.IGNORECASE | re.MULTILINE)
+_MD_EMPHASIS_RE = re.compile(r"[*_`]")
 
 
-def extract_python_files_from_response(text: str) -> dict[str, str]:
-    """Extract `solution.py` / `test_solution.py` from fenced (optionally labeled) code blocks."""
-    files: dict[str, str] = {}
+def _extract_blocks(text: str) -> dict[str, tuple[str, bool]]:
+    """Map `solution.py` / `test_solution.py` to `(code, explicitly_labelled)` from fenced blocks."""
+    files: dict[str, tuple[str, bool]] = {}
     prev_end = 0
     for match in _FENCE_RE.finditer(text):
         lang = match.group(1).lower()
-        code = match.group(2).rstrip("\n") + "\n"
+        info = match.group(2)
+        code = match.group(3).rstrip("\n") + "\n"
         preceding = text[prev_end : match.start()][-200:]
         prev_end = match.end()
         if lang not in {"", "python", "py", "python3"}:
@@ -55,31 +52,63 @@ def extract_python_files_from_response(text: str) -> dict[str, str]:
         if not code.strip():
             continue
 
-        name: str | None = None
         first_line = code.lstrip().splitlines()[0] if code.strip() else ""
-        label = _FILE_LABEL_RE.search(first_line) if first_line.lstrip().startswith("#") else None
+        label = _FILE_LABEL_RE.search(info)
+        if label is None and first_line.lstrip().startswith("#"):
+            label = _FILE_LABEL_RE.search(first_line)
         if label is None:
             labels = list(_FILE_LABEL_RE.finditer(preceding))
             label = labels[-1] if labels else None
         if label is not None:
-            name = f"{label.group(1)}.py"
+            name, labelled = f"{label.group(1)}.py", True
         elif "def test_" in code:
-            name = TEST_NAME
+            name, labelled = TEST_NAME, False
         else:
-            name = SOLUTION_NAME
-        files.setdefault(name, code)
+            name, labelled = SOLUTION_NAME, False
+        # First block per name wins, except that an explicitly labelled block beats an unlabelled one.
+        if name not in files or (labelled and not files[name][1]):
+            files[name] = (code, labelled)
     return files
 
 
+def extract_python_files_from_response(text: str) -> dict[str, str]:
+    """Extract `solution.py` / `test_solution.py` from fenced (optionally labeled) code blocks."""
+    return {name: code for name, (code, _) in _extract_blocks(text).items()}
+
+
+def _top_level_names(source: str) -> set[str] | None:
+    """Top-level function/class names of `source`, or None when it does not parse."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+
+def _fallback_may_write(existing: str | None, code: str, labelled: bool) -> bool:
+    """Decide whether a code-block fallback may write `code` over `existing` (None = file absent)."""
+    new_names = _top_level_names(code)
+    if new_names is None:
+        return False  # never write what does not parse
+    if existing is None or labelled:
+        return True
+    old_names = _top_level_names(existing) or set()
+    return old_names <= new_names
+
+
+def parse_review_verdict(review_text: str) -> str:
+    """Return `critical`, `ok` or `unknown` from the LAST explicit `VERDICT:`/`VERDIKT:` line."""
+    verdicts = _VERDICT_RE.findall(_MD_EMPHASIS_RE.sub("", review_text))
+    return verdicts[-1].lower() if verdicts else "unknown"
+
+
 def review_has_critical_issues(review_text: str) -> bool:
-    """Return True when a review reports critical bugs (`VERDICT: CRITICAL` or critical findings)."""
-    verdicts = _VERDICT_RE.findall(review_text)
-    if verdicts:
-        return verdicts[-1].lower() == "critical"
-    for line in review_text.splitlines():
-        if _CRITICAL_WORD_RE.search(line) and not _NEGATION_RE.search(line):
-            return True
-    return False
+    """Return True only when the review's explicit verdict is CRITICAL."""
+    return parse_review_verdict(review_text) == "critical"
 
 
 def _tail_bytes(text: str, max_bytes: int) -> str:
@@ -113,7 +142,9 @@ class TrioRunResult:
     pytest_output: str = ""
     pytest_fix_iterations: int = 0
     review_critical: bool = False
+    review_verdict: str = "unknown"  # critical | ok | unknown | not_performed
     review_fix_applied: bool = False
+    review_fix_kept: bool = False  # fix passed pytest (not re-reviewed); False = discarded
     errors: list[str] = field(default_factory=list)
 
 
@@ -141,7 +172,9 @@ class TrioPipeline:
     def _snapshot(self, *paths: Path) -> list[str | None]:
         return [p.read_text(encoding="utf-8") if p.is_file() else None for p in paths]
 
-    def _ask_coder(self, prompt: str, run_dir: Path, solution: Path, test: Path) -> None:
+    def _ask_coder(
+        self, prompt: str, run_dir: Path, solution: Path, test: Path, *, protect_test: bool = False
+    ) -> None:
         """Send a prompt to 253 with the bounded scratch tool loop; fall back to fenced blocks."""
         before = self._snapshot(solution, test)
         res = self.app.query_peer_vm(
@@ -152,12 +185,17 @@ class TrioPipeline:
             max_peer_tool_steps=CODER_TOOL_STEPS,
         )
         after = self._snapshot(solution, test)
-        extracted = extract_python_files_from_response(res.answer)
+        extracted = _extract_blocks(res.answer)
         for path, old, new in zip((solution, test), before, after):
             if new is not None and new != old:
                 continue  # the tool loop already produced/changed this file
-            code = extracted.get(path.name)
-            if code:
+            found = extracted.get(path.name)
+            if not found:
+                continue
+            code, labelled = found
+            if protect_test and path == test and not labelled:
+                continue  # a fix pass targets solution.py; never clobber tests via unlabelled blocks
+            if _fallback_may_write(new, code, labelled):
                 path.write_text(code, encoding="utf-8", newline="\n")
                 self.app.console.print(f"[dim]📄 {file_link_markup(path)} (záloha z bloku kódu)[/dim]")
 
@@ -205,7 +243,14 @@ class TrioPipeline:
             task,
             budget,
         )
-        spec = self._ask_text(SPEC_VMID, spec_prompt) or task
+        spec = self._ask_text(SPEC_VMID, spec_prompt)
+        if not spec:
+            app.console.print("[yellow]VM 254 vrátila prázdný spec, zkouším znovu.[/yellow]")
+            spec = self._ask_text(SPEC_VMID, spec_prompt)
+        if not spec:
+            result.errors.append("VM 254 dvakrát vrátila prázdný spec, běh přerušen")
+            self._finish(result)
+            return result
         result.spec_path.write_text(spec + "\n", encoding="utf-8", newline="\n")
 
         # Step 2: code + tests by 253
@@ -236,23 +281,37 @@ class TrioPipeline:
             )
             fix_head = f"pytest FAILED in {rel}. Fix {SOLUTION_NAME} (read_file/write_file). Output tail: "
             fix_prompt = _fit_prompt(fix_head, result.pytest_output, budget, keep_end=True)
-            self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path)
+            self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path, protect_test=True)
             result.passed, result.pytest_output = self._run_pytest(run_dir)
 
         # Step 4: review by 254 (+ max 1 fix pass if critical)
         self._step(4, "review (254)")
         review = self._review(result)
+        if review:
+            result.review_verdict = parse_review_verdict(review)
+        else:
+            result.review_verdict = "not_performed"
+            review = "Review neproběhlo: VM 254 dvakrát vrátila prázdnou odpověď."
         result.review_path.write_text(review + "\n", encoding="utf-8", newline="\n")
-        result.review_critical = review_has_critical_issues(review)
+        result.review_critical = result.review_verdict == "critical"
         fix_passes = 0
         while result.review_critical and fix_passes < MAX_REVIEW_FIX_PASSES:
             fix_passes += 1
             result.review_fix_applied = True
             app.console.print("[yellow]Review našlo kritické chyby, jedna oprava na 253[/yellow]")
+            snapshot = self._snapshot(result.solution_path, result.test_path)
             fix_head = f"Reviewer found critical bugs in {rel}/{SOLUTION_NAME}. Fix via write_file. Review: "
             fix_prompt = _fit_prompt(fix_head, review, budget)
-            self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path)
+            self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path, protect_test=True)
             result.passed, result.pytest_output = self._run_pytest(run_dir)
+            if result.passed:
+                result.review_fix_kept = True
+            else:
+                for path, content in zip((result.solution_path, result.test_path), snapshot):
+                    if content is not None:
+                        path.write_text(content, encoding="utf-8", newline="\n")
+                app.console.print("[yellow]Oprava po review rozbila testy, vracím původní soubory.[/yellow]")
+                result.passed, result.pytest_output = self._run_pytest(run_dir)
 
         self._finish(result)
         return result
@@ -261,7 +320,10 @@ class TrioPipeline:
         sol = result.solution_path.read_text(encoding="utf-8")
         tst = result.test_path.read_text(encoding="utf-8")
         status = "PASSED" if result.passed else "FAILED"
-        head = "Critical code review. Reply 'VERDICT: OK' or 'VERDICT: CRITICAL' first, then bugs. "
+        head = (
+            "Critical code review. Give your reasoning and the bugs first; the LAST line of your reply "
+            "must be exactly 'VERDICT: OK' or 'VERDICT: CRITICAL'. "
+        )
         summary = f"pytest {status}: {self._last_line(result.pytest_output)[:100]} "
         room = max(0, self.prompt_budget - len((head + summary).encode("utf-8")) - 40)
         sol_len = len(sol.encode("utf-8"))
@@ -271,7 +333,11 @@ class TrioPipeline:
         sol_fit, _ = truncate_utf8(sol, sol_budget)
         tst_fit, _ = truncate_utf8(tst, room - len(sol_fit.encode("utf-8")))
         prompt = f"{head}{summary}[solution.py] {sol_fit} [test_solution.py] {tst_fit}"
-        return self._ask_text(SPEC_VMID, prompt) or "VERDICT: OK (prázdná odpověď reviewera)"
+        reply = self._ask_text(SPEC_VMID, prompt)
+        if not reply:
+            self.app.console.print("[yellow]VM 254 vrátila prázdný review, zkouším znovu.[/yellow]")
+            reply = self._ask_text(SPEC_VMID, prompt)
+        return reply  # empty string = review not performed
 
     def _finish(self, result: TrioRunResult) -> None:
         """Step 5: concise Czech summary with clickable links."""
@@ -288,9 +354,20 @@ class TrioPipeline:
         if result.pytest_fix_iterations:
             con.print(f"Opravy kódu po pytestu: {result.pytest_fix_iterations}")
         if result.review_path.is_file():
-            verdict = "kritické chyby" if result.review_critical else "bez kritických chyb"
-            fixed = ", opraveno" if result.review_fix_applied else ""
-            con.print(f"Review: {verdict}{fixed}")
+            if result.review_verdict == "not_performed":
+                con.print("Review: review neproběhlo (VM 254 vrátila prázdnou odpověď)")
+            elif result.review_verdict == "unknown":
+                con.print("Review: verdikt nerozpoznán (bez opravy)")
+            elif not result.review_critical:
+                con.print("Review: bez kritických chyb")
+            elif result.review_fix_kept:
+                con.print(
+                    "Review: kritické chyby, oprava prošla testy, ale nebyla znovu zkontrolována reviewem"
+                )
+            else:
+                con.print(
+                    "Review: kritické chyby, oprava zahozena (rozbila testy), kritické chyby zůstávají otevřené"
+                )
         for path in (result.spec_path, result.solution_path, result.test_path, result.review_path):
             if path.is_file():
                 con.print(f"📄 {file_link_markup(path, path.name)}")
