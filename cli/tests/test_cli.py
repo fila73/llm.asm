@@ -945,9 +945,16 @@ def test_deploy_superman_script_present_and_lf() -> None:
     assert "--scsihw virtio-scsi-pci" in text
     assert '--scsi0 "${ISO_STORAGE},media=cdrom"' in text
     assert "--boot order=scsi0" in text and "--balloon 0" in text
-    assert "--memory 12288" in text and "--memory 8192" not in text
-    assert text.count("memory=6144") == 4 and "memory=4096" not in text
-    assert "-m 12288,slots=4" in text
+    assert 'VM_MEMORY_MB="${VM_MEMORY_MB:-12288}"' in text and "--memory 8192" not in text
+    assert '--memory "${VM_MEMORY_MB}"' in text and 'VM_NODE_MB="${VM_NODE_MB:-$((VM_MEMORY_MB / 2))}"' in text
+    assert text.count("memory=${VM_NODE_MB}") == 2 and "memory=4096" not in text
+    assert 'VM_MAXMEM="${VM_MAXMEM:-160G}"' in text
+    assert "-m ${VM_MEMORY_MB},slots=4,maxmem=${VM_MAXMEM}" in text
+    assert 'LV_SIZE="${LV_SIZE:-160G}"' in text and "mkfs.ext4 -F -m 1" in text
+    assert "defaults,noatime,nofail" in text
+    assert '${MODEL_BIN}.done' in text and 'FORCE_EXPORT' in text and 'FORCE_RECONFIGURE' in text
+    assert "getent hosts deb.debian.org" in text and "qm config" in text
+    assert text.count("qm set") == 1 and text.count("qm create") == 1
     assert 'EXPORT_CT="${EXPORT_CT:-251}"' in text
     assert "trap cleanup_ct EXIT" in text and "pct destroy" in text and "--purge" in text
     assert "import numpy, requests" in text

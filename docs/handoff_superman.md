@@ -5,9 +5,9 @@
 
 ---
 
-> **Update 2026-11-30:** the script bugs listed in item 3 of section 2 ("`deploy_superman_235b.sh` bugs to fix first": `--out`, `.tmp` + `--tmp-dir`, `virtio-scsi-pci` CD-ROM + `--boot order=scsi0` + `--balloon 0`, `CT 251` fallback) are fixed in `fa41640` / `2c4543e` (verified only by `bash -n` + unit test; the script has NOT been executed, VM 255 is not provisioned). **Still open / inconsistent with this handoff:**
-> - The script now uses `--memory 12288` (`6144` MiB per NUMA node, QEMU `-m 12288`) with `MAX_SEQ_LEN=40960`, following `handoff_trio_v2.md` 1.3 (`7.34 GiB` KV cache vs `9 GiB` contiguous above 4G). Section 2 item 2 below recommended `16384` MiB for `ctx=40960`, or `12288` MiB only with `ctx=32768`. The `12288` MiB + `ctx=40960` combination is not live-verified; confirm it (or switch to `16384` MiB) when creating VM 255.
-> - `LV_SIZE` is **unchanged**: the script still defaults to `140G` (`LV_SIZE="${LV_SIZE:-140G}"`), while item 1 below recommends `160G` and `mkfs.ext4 -F -m 1` (the script still runs plain `mkfs.ext4 -F`). Override with `LV_SIZE=160G` or edit the script before running.
+> **Update 2026-11-30:** the script bugs listed in item 3 of section 2 ("`deploy_superman_235b.sh` bugs to fix first": `--out`, `.tmp` + `--tmp-dir`, `virtio-scsi-pci` CD-ROM + `--boot order=scsi0` + `--balloon 0`, `CT 251` fallback) are fixed in `fa41640` / `2c4543e` (verified only by `bash -n` + unit test; the script has NOT been executed, VM 255 is not provisioned). **Reconciled with the script afterwards (see `fix(deploy)` commit):** `LV_SIZE` now defaults to `160G` and `mkfs.ext4 -F -m 1` is used (done); fstab uses `nofail`; the export is idempotent (`${MODEL_BIN}.done` marker, `FORCE_EXPORT=1`); an existing VM 255 is only reconfigured if its name matches and it is stopped (`FORCE_RECONFIGURE=1` overrides the name check). **Still open / inconsistent with this handoff:**
+> - The script now uses `--memory 12288` (`6144` MiB per NUMA node, QEMU `-m 12288`) with `MAX_SEQ_LEN=40960`, following `handoff_trio_v2.md` 1.3 (`7.34 GiB` KV cache vs `9 GiB` contiguous above 4G). Section 2 item 2 below recommended `16384` MiB for `ctx=40960`, or `12288` MiB only with `ctx=32768`. The `12288` MiB + `ctx=40960` combination is **not live-verified**; confirm it (or switch to `16384` MiB with `VM_MEMORY_MB=16384`; `VM_MAXMEM` must then still cover model `~126 GiB` + guest RAM) when creating VM 255. RAM is overridable via `VM_MEMORY_MB` (per NUMA node = half, `VM_NODE_MB`).
+> - `LV_SIZE` (`160G`) and `mkfs.ext4 -F -m 1` are now **done** in the script (section 2 item 1).
 > - Items 4-6 (HTTP retry/backoff in `export_moe_q4.py`, `VmProfile.default_timeout`, 64-bit offset audit) were not touched.
 
 ## 1. Verified Target Model Specs (`Qwen/Qwen3-235B-A22B-Instruct-2507`)
@@ -34,11 +34,11 @@ Verified directly from HuggingFace `config.json`, `model.safetensors.index.json`
 
 1. **`jedna/jedna` LV size & ext4 reserve:**
    - Pool `jedna` has `~332 GiB` free (`pve/aios-models` only has `29 GiB` free — do NOT put `235B` on `pve`!).
-   - Increase `LV_SIZE` in `scripts/deploy_superman_235b.sh` from `140G` to **`160G`** and format with `mkfs.ext4 -F -m 1` (5% default root reserve on `140G` + `126 GiB` `.asmbin` + two `4 GiB` temp shards risks `ENOSPC`).
+   - Done in `scripts/deploy_superman_235b.sh`: `LV_SIZE` default `160G` (was `140G`), formatted with `mkfs.ext4 -F -m 1` (reason: 5% default root reserve on `140G` + `126 GiB` `.asmbin` + two `4 GiB` temp shards risked `ENOSPC`).
 2. **Guest RAM & FP16 KV-cache Arena for `94` layers:**
    - `94` layers × `2` × `4` KV heads × `128` × `2 B` = **`188 KiB/token`** (`~7.5 GiB` arena at `ctx=40960`, or `~6.0 GiB` at `ctx=32768`).
    - `8192 MiB` guest RAM only gives `~5 GiB` contiguous above `4 GiB` -> **`40960` would fail arena allocation!**
-   - **Fix:** Give VM `255` **`16384 MiB` (`16 GiB`) guest RAM** (`numa0=8192M, numa1=8192M`, `maxmem=192G`) for `ctx=40960` (`~7.5 GiB` arena), OR `12288 MiB` (`12 GiB`) with `ctx=32768`. Total Superman footprint (`~125 + 16 = 141 GiB`) still leaves `~25–30 GiB` headroom on the `188 GiB` host (`VM 105` + `VM 106` stay running untouched!).
+   - **Script default (unverified):** `VM_MEMORY_MB=12288` (`numa0=6144M, numa1=6144M`, `VM_MAXMEM=160G`) with `ctx=40960`, per `handoff_trio_v2.md` 1.3. **Fallback:** `VM_MEMORY_MB=16384` (`8192M` per node; `maxmem` must still cover model `~126 GiB` + RAM, `160G` is enough, `192G` is also fine) for `ctx=40960` (`~7.5 GiB` arena); `12288` MiB is safe only with `ctx=32768`. Total Superman footprint (`~125 + 16 = 141 GiB`) still leaves `~25–30 GiB` headroom on the `188 GiB` host (`VM 105` + `VM 106` stay running untouched!).
 3. **`scripts/deploy_superman_235b.sh` bugs to fix first:**
    - `--output` -> `--out` (matches `export_moe_q4.py`).
    - Add `mkdir -p "${MOUNT_DIR}/.tmp"` and pass `--tmp-dir "${MOUNT_DIR}/.tmp"` (NEVER use `pve-root` `/` which only has `14 GiB` free!).
@@ -63,10 +63,10 @@ Verified directly from HuggingFace `config.json`, `model.safetensors.index.json`
    - Fix `scripts/deploy_superman_235b.sh`.
    - Run `pytest cli/tests` and commit fixes to local git.
 2. **Host provisioning & overnight export (`10.0.1.63`):**
-   - Provision `160G` thin LV `jedna/vm-superman-235b` (`mkfs.ext4 -F -m 1`), mount at `/mnt/aios-superman`, create temporary `CT 251` (`--mp0 /mnt/aios-superman,mp=/mnt/aios-superman`, `cores=10`, `memory=12288`).
-   - Run `python3 -u /root/llm.asm/scripts/export_moe_q4.py --hf-repo Qwen/Qwen3-235B-A22B-Instruct-2507 --out /mnt/aios-superman/qwen3-235b-a22b-q4_0.asmbin --max-seq-len 40960 --pad-align 2097152 --workers 8 --tmp-dir /mnt/aios-superman/.tmp`.
+   - Provision `160G` thin LV `jedna/vm-superman-235b` (`mkfs.ext4 -F -m 1`), mount at `/mnt/aios-superman`, create temporary `CT 251` (`--mp0 /mnt/aios-superman,mp=/mnt/aios-superman`, `cores=8` (= `WORKERS`), `memory=16384`; the script does this itself when host python lacks numpy/requests).
+   - Run `python3 -u /root/llm.asm/scripts/export_moe_q4.py --hf-repo Qwen/Qwen3-235B-A22B-Instruct-2507 --out /mnt/aios-superman/qwen3-235b-a22b-q4.asmbin --max-seq-len 40960 --pad-align 2097152 --workers 8 --tmp-dir /mnt/aios-superman/.tmp`.
 3. **Create VM `255` & live-verify `/mode superman` ↔ `/mode trio`:**
-   - Ensure Trio (`250/252/253/254`) is stopped (`DO NOT touch VM 105 or VM 106!`), create `VM 255` (`16 GiB` RAM `2×8 GiB` NUMA, `12` cores, `maxmem=192G`, NVDIMM `nv0` at `0x400000000`, `asm-llm-30b-os.iso`).
+   - Ensure Trio (`250/252/253/254`) is stopped (`DO NOT touch VM 105 or VM 106!`), create `VM 255` (`12288 MiB` RAM `2×6144 MiB` NUMA by default, or `16384 MiB` `2×8192 MiB` via `VM_MEMORY_MB=16384`, `12` cores, `maxmem=160G`, NVDIMM `nv0` at `0x400000000`, `asm-llm-30b-os.iso`).
    - Test `/mode superman` -> verify boot banner, `12/12` cores, `numa_maps` 50/50 split, `/bench` (`tok/s`), Czech + reasoning prompt with `/system`, idle CPU `<5%`, `free -h`.
    - Test `/mode trio` -> verify `VM 255` stops and `252`, `253`, `254` all restart cleanly and respond!
 4. **Cleanup & documentation:**
