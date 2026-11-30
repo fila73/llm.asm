@@ -129,6 +129,10 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   20480
 %define MAX_GEN_TOKENS      8192
+; Largest activation K the FAST_Q8 int8 buffers hold (must equal Q8_MAX_K in matmul.asm)
+%define MODEL_MAX_K         16384
+; Merge hash table mask implied by HT_SHIFT (tokenizer probes hash >> HT_SHIFT)
+%define HT_MASK_EXPECT      ((1 << (64 - HT_SHIFT)) - 1)
 
 ; --- Thread Pool Job Types ---
 %define TP_JOB_Q8_0         0

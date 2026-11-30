@@ -36,6 +36,7 @@ extern vga_set_color
 extern console_write
 extern console_write_cstr
 extern g_map_limit
+extern g_model_err
 extern console_readline
 extern timer_init
 extern timer_ns
@@ -661,6 +662,19 @@ kernel_main:
     lea     rdi, [rel msg_err_unmapped]
     jmp     .fatal
 .err_model:
+    mov     rax, [rel g_model_err]      ; header-check reason from model_init (or 0)
+    test    rax, rax
+    jz      .err_model_generic
+    push    rax
+    mov     dil, VGA_ATTR_RED
+    call    vga_set_color
+    lea     rdi, [rel msg_err_hdr]
+    call    console_write_cstr
+    pop     rdi
+    call    console_write_cstr
+    lea     rdi, [rel msg_nl]
+    jmp     .fatal
+.err_model_generic:
     lea     rdi, [rel msg_err_model]
 .fatal:
     push    rdi
@@ -1893,6 +1907,7 @@ msg_err_mod:    db "[FATAL] No .asmbin model found (pass -initrd, model_addr=, o
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+msg_err_hdr:    db "[FATAL] invalid .asmbin model: ", 0
 msg_err_unmapped: db "[FATAL] Model lies above the identity-mapped range (4 GiB without CPU flag pdpe1gb, 512 GiB max); expose pdpe1gb to the VM (e.g. -cpu host or +pdpe1gb)", 10, 0
 
 ; ============================================================================
