@@ -823,9 +823,13 @@ run_inference:
     jmp     .prompt_len_ok
 .trunc_rebuild:
     ; System prompt alone does not fit: re-encode with max_toks = L. The
-    ; tokenizer then caps the system/user text and always keeps the tags.
+    ; tokenizer then caps the system/user text; the user text may shrink to
+    ; nothing, and for a tiny L it drops the system turn or returns 0 tokens.
     ; g_chat_pos == 0 here, so the system prompt (if any) belongs in this turn.
     ; L < r12 <= MAX_PROMPT_TOKENS, so L never exceeds the prompt buffer.
+    mov     edi, 1                      ; colour is still yellow; rbx/r13 survive
+    lea     rsi, [rel msg_sys_fills]
+    call    write_cstr
     mov     rdi, rbx
     mov     rsi, [rbp + CTX_BUF_PROMPT]
     mov     rdx, r13
@@ -839,7 +843,12 @@ run_inference:
     call    tok_build_chat_prompt_sys
     mov     r12, rax
     test    r12, r12
-    jz      .done
+    jnz     .trunc_rb_ok
+    mov     edi, 1                      ; nothing fits: say so instead of silence
+    lea     rsi, [rel msg_ctx_tiny]
+    call    write_cstr
+    jmp     .done
+.trunc_rb_ok:
     cmp     r12, r13
     jbe     .prompt_len_ok
     mov     r12, r13
@@ -1846,6 +1855,8 @@ msg_sys_cleared: db "[chat] system prompt cleared (ctx=0/", 0
 msg_sys_trunc:  db "[WARN] system prompt too long; truncated to 16383 bytes", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_prompt_trunc: db "[WARN] prompt longer than context window; input truncated to fit", 10, 0
+msg_sys_fills:  db "[WARN] system prompt nearly fills the context window; your message may be cut or dropped", 10, 0
+msg_ctx_tiny:   db "[ERROR] context window too small for the chat template; nothing generated", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_mode_temp:  db "[mode] temp=", 0
