@@ -787,7 +787,10 @@ def test_trio_unknown_verdict_triggers_no_fix_and_prompt_asks_verdict_last(tmp_p
     assert result.review_verdict == "unknown" and not result.review_fix_applied
     assert "verdikt nerozpoznán" in buf.getvalue()
     assert not any("Reviewer found critical" in line for line in coder_peer.sent_lines)
-    prompt = spec_peer.sent_lines[-1]
+    assert result.review_followup_asked  # one follow-up; the mock echo names both words -> still unknown
+    assert "exactly one word" in spec_peer.sent_lines[-1]
+    assert "## Follow-up" in result.review_path.read_text(encoding="utf-8")
+    prompt = spec_peer.sent_lines[-2]
     assert "LAST line" in prompt and "the word VERDICT, a colon" in prompt
     assert "VERDICT: OK" not in prompt and "VERDICT: CRITICAL" not in prompt  # nothing echoable as a verdict
 
@@ -1038,3 +1041,104 @@ def test_trio_empty_review_once_then_valid_review_is_used(tmp_path: Path) -> Non
     assert result.review_verdict == "ok" and result.passed
     assert "zkouším znovu" in buf.getvalue()
     assert "VERDICT: OK" in result.review_path.read_text(encoding="utf-8")
+
+
+# -- verdict follow-up, lenient "OK, no critical ..." lines, more test functions ---------------
+def test_trio_verdict_line_mentioning_the_other_word_counts_by_first_word() -> None:
+    assert parse_review_verdict("VERDICT: OK, no critical issues") == "ok"
+    assert parse_review_verdict("VERDICT: OK - nothing critical found") == "ok"
+    assert parse_review_verdict("VERDICT: CRITICAL, definitely not OK") == "critical"
+    assert parse_review_verdict("VERDICT: not OK, critical") == "unknown"
+    # Side-by-side alternatives stay an echo.
+    assert parse_review_verdict("VERDICT: OK, CRITICAL") == "unknown"
+    assert parse_review_verdict("VERDICT: OK | CRITICAL") == "unknown"
+    assert parse_review_verdict("Verdikt: OK nebo CRITICAL") == "unknown"
+
+
+def test_trio_followup_verdict_parser() -> None:
+    from aios_cli.trio import parse_followup_verdict
+
+    assert parse_followup_verdict("OK") == "ok"
+    assert parse_followup_verdict("**Critical.**") == "critical"
+    assert parse_followup_verdict("I cannot name one.\nVERDICT: OK") == "ok"
+    assert parse_followup_verdict("OK or CRITICAL") == "unknown"
+    assert parse_followup_verdict("The verdict is OK") == "unknown"  # not a bare word, no verdict line
+    assert parse_followup_verdict("") == "unknown"
+
+
+def test_trio_unknown_verdict_resolved_by_followup(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "Looks fine to me.", "OK"],
+        lambda rel: _base(rel, _TEST1, _SOL_OK),
+    )
+    assert result.review_first_verdict == "unknown" and result.review_verdict == "ok"
+    assert result.review_followup_asked and not result.review_fix_applied
+    assert "verdikt až po doplňujícím dotazu" in buf.getvalue()
+    text = result.review_path.read_text(encoding="utf-8")
+    assert "Looks fine to me." in text and "## Follow-up" in text
+
+
+def test_trio_unknown_verdict_followup_critical_triggers_fix(tmp_path: Path) -> None:
+    sol_v2 = "def add(a, b):\n    return b + a\n"
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "Hmm.", "CRITICAL"],
+        lambda rel: _base(rel, _TEST1, _SOL_OK) + [_write_call(rel, "solution.py", sol_v2), "Fixed."],
+    )
+    assert result.review_first_verdict == "unknown" and result.review_critical
+    assert result.review_fix_applied and result.review_fix_kept
+
+
+def test_trio_critical_with_passing_tests_withdrawn_on_followup(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    spec_peer, coder_peer = _prime(
+        app,
+        transport,
+        ["spec", "VERDICT: CRITICAL", "I cannot name a failing input; the code is correct.\nVERDICT: OK"],
+        lambda rel: _base(rel, _TEST1, _SOL_OK),
+    )
+    result = app.run_trio("add")
+    assert result.review_first_verdict == "critical" and result.review_verdict == "ok"
+    assert not result.review_critical and not result.review_fix_applied and result.passed
+    assert "concrete input" in spec_peer.sent_lines[-1]
+    assert not any("Reviewer found critical" in line for line in coder_peer.sent_lines)
+    assert "vzal CRITICAL po doplňujícím dotazu zpět" in buf.getvalue()
+
+
+def test_trio_critical_confirmed_on_followup_passes_counterexample_to_coder(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    sol_v2 = "def add(a, b):\n    return b + a\n"
+    _spec, coder_peer = _prime(
+        app,
+        transport,
+        ["spec", "VERDICT: CRITICAL", "add('a', 1) raises TypeError.\nVERDICT: CRITICAL"],
+        lambda rel: _base(rel, _TEST1, _SOL_OK) + [_write_call(rel, "solution.py", sol_v2), "Fixed."],
+    )
+    result = app.run_trio("add")
+    assert result.review_critical and result.review_fix_applied and result.review_followup_asked
+    fix_prompt = next(line for line in coder_peer.sent_lines if "Reviewer found critical" in line)
+    assert "raises TypeError" in fix_prompt
+
+
+def test_trio_critical_with_failing_tests_gets_no_followup(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    spec_peer, _coder = _prime(
+        app,
+        transport,
+        ["spec", "VERDICT: CRITICAL"],
+        lambda rel: _base(rel, _TEST1, _SOL_BAD) + ["No idea.", "No idea.", "Still no idea.", "Nope."],
+    )
+    result = app.run_trio("add")
+    assert result.review_critical and not result.review_followup_asked
+    assert not any("concrete input" in line for line in spec_peer.sent_lines)
+
+
+def test_trio_coder_prompt_asks_for_several_test_functions(tmp_path: Path) -> None:
+    from aios_cli.trio import MIN_TEST_FUNCTIONS
+
+    app, transport, buf = _make_test_app(tmp_path)
+    _spec, coder_peer = _prime(app, transport, ["spec", "VERDICT: OK"], lambda rel: _base(rel, _TEST1, _SOL_OK))
+    app.run_trio("add")
+    code_prompt = next(line for line in coder_peer.sent_lines if "write_file" in line)
+    assert f"at least {MIN_TEST_FUNCTIONS} separate test_ functions" in code_prompt

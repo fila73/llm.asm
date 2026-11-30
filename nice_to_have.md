@@ -15,12 +15,12 @@
 - [ ] **Batched `GEMM` prefill (volitelné, Wave 3 — nezahájeno):**
   - Zrychlení zpracování dlouhých promptů (prefill) sdílením načtených vah přes více tokenů najednou místo sekvenčního `GEMV` po jednom tokenu.
   - Vstup pro rozhodnutí: naměřený prefill `5.55 tok/s` na VM `252` (`1950` tokenů, 8+ KiB canary) a `15 min 40 s` pro jeden `/trio` běh.
-- [ ] **Robustnější verdikt review v `/trio`:**
+- [x] **Robustnější verdikt review v `/trio` (hotovo v kódu, na živých VM zatím neověřeno):**
   - `254` v živém testu začal review `VERDICT: CRITICAL`, ale jeho vlastní úvaha pak kód shledala správným (falešně pozitivní verdikt = zbytečný opravný průchod `253`). Požádat o verdikt AŽ PO úvaze, případně verdikt znovu ověřit druhým dotazem.
   - Částečně hotovo (`a22253c`, `acd603d`): prompt žádá verdikt na POSLEDNÍM řádku po úvaze a `parse_review_verdict` (`cli/aios_cli/trio.py`) bere poslední jednoznačný řádek `VERDICT:`/`VERDIKT:`; výsledek je `critical` / `ok` / `unknown`. Na živých VM po této změně netestováno.
-  - Zbývá: řádek s oběma slovy (např. `VERDICT: OK, no critical issues`) se bere jako ozvěna šablony a vyjde `unknown` — přísnější, než bylo zamýšleno; ověření verdiktu druhým dotazem není implementováno.
-- [ ] **Více testovacích funkcí od codera v `/trio`:**
-  - Coder (`253`) vytvořil jedinou testovací funkci; v role promptu / zadání povzbudit více testovacích funkcí (okrajové případy ze `spec.md`).
+  - Dokončeno: řádek, který druhé slovo jen zmiňuje (`VERDICT: OK, no critical issues`), se počítá podle prvního slova; ozvěna šablony je jen výčet obou možností vedle sebe (`OK or CRITICAL`, `OK/CRITICAL`). Doplňující dotaz na `254` (`_confirm_verdict`, nejvýše jeden na běh, ve stejné konverzaci): při chybějícím verdiktu žádá jedno slovo, při `CRITICAL` a procházejícím `pytest` žádá konkrétní vstup se špatným výsledkem; `CRITICAL` se bere zpět jen výslovným `OK`. Odpověď se připojí do `review.md` (`## Follow-up`) a při potvrzeném `CRITICAL` jde i coderovi.
+- [x] **Více testovacích funkcí od codera v `/trio` (hotovo v kódu, na živých VM zatím neověřeno):**
+  - Coder (`253`) vytvořil jedinou testovací funkci; zadání v kroku 2 teď žádá nejméně `4` samostatné funkce `test_` (jedna na okrajový případ ze `spec.md`, `MIN_TEST_FUNCTIONS`). Je to požadavek v promptu, počet se nevynucuje.
 - [x] **Zvětšit bufer `/system` v OS nad `1024 B` (Hotovo v kódu `af500b1`, ISO zatím nenasazeno):**
   - Bufer systémového promptu v bare-metal OS zůstal `1024 B` (`/system` omezen na `1023 B`) i po zvětšení řádkového bufferu na `16384 B`.
   - `SYS_PROMPT_BUF_SIZE = 16384` (`llm.asm/02-baremetal-os/os_constants.inc`), při ořezu varování. Ověřeno v QEMU (`/system` s `3000 B`, syntetický model, `raw=1`). VM `252`/`253`/`254` běží na starém ISO a dál tiše ořezávají na `1023 B`, dokud se ISO nepřestaví a nenasadí.

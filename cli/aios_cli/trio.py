@@ -43,6 +43,13 @@ _VERDICT_RE = re.compile(
 )
 _VERDICT_WORD_RE = re.compile(r"(critical|ok)\b", re.IGNORECASE)
 _BOTH_WORDS_RES = (re.compile(r"\bcritical\b", re.IGNORECASE), re.compile(r"\bok\b", re.IGNORECASE))
+# Both options offered side by side ("OK or CRITICAL", "OK/CRITICAL", "OK or VERDICT: CRITICAL"):
+# an echoed prompt template, not a decision.
+_VERDICT_ECHO_RE = re.compile(
+    r"\b(?:ok|critical)\b\W*(?:(?:or|nebo)\b\W*)?(?:verdi(?:ct|kt)\b\W*)?\b(?:ok|critical)\b",
+    re.IGNORECASE,
+)
+MIN_TEST_FUNCTIONS = 4  # asked of the coder in step 2 (a request, not enforced)
 _MD_EMPHASIS_RE = re.compile(r"[*_`]")
 _PIPELINE_FILES = {"spec.md", SOLUTION_NAME, TEST_NAME, "review.md"}
 
@@ -145,16 +152,34 @@ def _fallback_may_write(existing: str | None, code: str, labelled: bool) -> bool
 def parse_review_verdict(review_text: str) -> str:
     """Return `critical`, `ok` or `unknown` from the LAST unambiguous `VERDICT:`/`VERDIKT:` line.
 
-    A line naming both OK and CRITICAL (an echoed prompt template) is not a verdict and is skipped.
+    A line offering both words as alternatives ("OK or CRITICAL", an echoed prompt template) is not
+    a verdict and is skipped. A line that merely mentions the other word after its verdict
+    ("OK, no critical issues") counts by its first word.
     """
     for m in reversed(list(_VERDICT_RE.finditer(_MD_EMPHASIS_RE.sub("", review_text)))):
         rest = m.group("rest")
-        if all(r.search(rest) for r in _BOTH_WORDS_RES):
+        if all(r.search(rest) for r in _BOTH_WORDS_RES) and _VERDICT_ECHO_RE.search(rest):
             continue
         word = _VERDICT_WORD_RE.match(rest.strip())
         if word:
             return word.group(1).lower()
     return "unknown"
+
+
+def parse_followup_verdict(reply: str) -> str:
+    """Verdict from the answer to a follow-up question: a `VERDICT:` line, else a bare single word.
+
+    A reply naming both words without a verdict line stays `unknown`.
+    """
+    verdict = parse_review_verdict(reply)
+    if verdict != "unknown":
+        return verdict
+    plain = _MD_EMPHASIS_RE.sub("", reply)
+    has_critical, has_ok = (bool(r.search(plain)) for r in _BOTH_WORDS_RES)
+    if has_critical == has_ok:
+        return "unknown"
+    word = _VERDICT_WORD_RE.match(plain.strip())
+    return word.group(1).lower() if word else "unknown"
 
 
 def review_has_critical_issues(review_text: str) -> bool:
@@ -194,6 +219,8 @@ class TrioRunResult:
     pytest_fix_iterations: int = 0
     review_critical: bool = False
     review_verdict: str = "unknown"  # critical | ok | unknown | not_performed
+    review_first_verdict: str = "unknown"  # verdict of the review itself, before any follow-up
+    review_followup_asked: bool = False  # 254 was asked a second time about its verdict
     review_fix_applied: bool = False
     review_fix_kept: bool = False  # fix passed pytest (not re-reviewed); False = discarded
     review_fix_baseline_passed: bool = False  # pytest state right before the review fix pass
@@ -360,7 +387,8 @@ class TrioPipeline:
         )
         code_tail = (
             f" | write_file {rel}/{SOLUTION_NAME} and {rel}/{TEST_NAME} "
-            "(test does `from solution import ...`). Do not run pytest."
+            f"(test does `from solution import ...`; at least {MIN_TEST_FUNCTIONS} separate test_ functions, "
+            "one per edge case of the spec). Do not run pytest."
         )
         code_prompt = _fit_prompt(code_head, spec, budget, tail=code_tail)
         self._ask_coder(code_prompt, run_dir, result.solution_path, result.test_path)
@@ -389,7 +417,8 @@ class TrioPipeline:
         self._step(4, "review (254)")
         review = self._review(result)
         if review:
-            result.review_verdict = parse_review_verdict(review)
+            result.review_verdict = result.review_first_verdict = parse_review_verdict(review)
+            review = self._confirm_verdict(result, review)
         else:
             result.review_verdict = "not_performed"
             review = "Review neproběhlo: VM 254 dvakrát vrátila prázdnou odpověď."
@@ -449,6 +478,40 @@ class TrioPipeline:
             reply = self._ask_text(SPEC_VMID, prompt)
         return reply  # empty string = review not performed
 
+    def _confirm_verdict(self, result: TrioRunResult, review: str) -> str:
+        """Ask 254 once more when its verdict is missing, or CRITICAL although pytest passes.
+
+        Same conversation, so the question is short. An unreadable answer changes nothing; a CRITICAL
+        is only ever taken back by an explicit OK. Returns the review text with the follow-up appended.
+        """
+        first = result.review_verdict
+        if first == "unknown":
+            question = (
+                "Your review has no clear final verdict. Reply with exactly one word: OK when "
+                "solution.py has no critical defect, CRITICAL otherwise."
+            )
+        elif first == "critical" and result.passed:
+            question = (
+                "The tests pass. Name one concrete input for which solution.py returns a wrong result or "
+                "crashes, with the expected and the actual output. If you cannot name one, the verdict is OK. "
+                "The LAST line of your reply must be the word VERDICT, a colon, then a single word."
+            )
+        else:
+            return review
+        self.app.console.print(
+            "[dim]Doplňující dotaz na verdikt (254): "
+            + ("verdikt chybí" if first == "unknown" else "CRITICAL při procházejících testech")
+            + "[/dim]"
+        )
+        result.review_followup_asked = True
+        reply = self._ask_text(SPEC_VMID, question)
+        if not reply:
+            return review
+        second = parse_followup_verdict(reply)
+        if second != "unknown":
+            result.review_verdict = second
+        return f"{review}\n\n## Follow-up\n\n{reply}"
+
     def _finish(self, result: TrioRunResult) -> None:
         """Step 5: concise Czech summary with clickable links."""
         self._step(5, "shrnutí")
@@ -467,9 +530,14 @@ class TrioPipeline:
             if result.review_verdict == "not_performed":
                 con.print("Review: review neproběhlo (VM 254 vrátila prázdnou odpověď)")
             elif result.review_verdict == "unknown":
-                con.print("Review: verdikt nerozpoznán (bez opravy)")
+                con.print("Review: verdikt nerozpoznán ani po doplňujícím dotazu (bez opravy)")
             elif not result.review_critical:
-                con.print("Review: bez kritických chyb")
+                if result.review_first_verdict == "critical":
+                    con.print("Review: bez kritických chyb (254 vzal CRITICAL po doplňujícím dotazu zpět)")
+                elif result.review_first_verdict == "unknown":
+                    con.print("Review: bez kritických chyb (verdikt až po doplňujícím dotazu)")
+                else:
+                    con.print("Review: bez kritických chyb")
             elif result.review_fix_kept:
                 con.print(
                     "Review: kritické chyby, oprava prošla testy, ale nebyla znovu zkontrolována reviewem"
