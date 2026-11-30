@@ -36,6 +36,7 @@ global g_mb_magic
 global g_mb_info
 global g_boot_tsc
 global g_has_avx2_fma
+global g_map_limit
 
 ; ============================================================================
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
@@ -126,6 +127,11 @@ _start:
     cmp     ecx, 2048
     jb      .fill_pd
 
+    ; g_map_limit = end of the identity map: 4 GiB unless 1 GiB pages are available.
+    ; Kernel/runtime check every physical address (model, heap, ACPI) against it.
+    mov     dword [g_map_limit], 0
+    mov     dword [g_map_limit + 4], 1  ; 0x1_0000_0000 = 4 GiB
+
     ; Check CPUID 0x80000001 EDX bit 26 (PDPE1GB) for 1 GiB huge pages (4..512 GiB)
     mov     eax, 0x80000000
     cpuid
@@ -151,6 +157,7 @@ _start:
     inc     ecx
     cmp     ecx, 512
     jb      .fill_pdpt_1gb
+    mov     dword [g_map_limit + 4], 0x80 ; 0x80_0000_0000 = 512 GiB
 .no_1gb:
 
     ; Load CR3 with PML4 physical address
@@ -523,3 +530,5 @@ g_boot_tsc:     resq 1
 g_mb_magic:     resd 1
 g_mb_info:      resd 1
 g_has_avx2_fma: resd 1
+alignb 8
+g_map_limit:    resq 1                  ; identity-mapped physical limit (4 or 512 GiB)

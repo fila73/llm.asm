@@ -35,6 +35,7 @@ extern vga_clear
 extern vga_set_color
 extern console_write
 extern console_write_cstr
+extern g_map_limit
 extern console_readline
 extern timer_init
 extern timer_ns
@@ -168,9 +169,9 @@ kernel_main:
     mov     r13, [rel g_cmd_model_addr]
     test    r13, r13
     jz      .try_nvdimm_model
-    mov     rax, 0x8000000000           ; 512 GiB identity-map limit
-    cmp     r13, rax
-    jae     .err_no_module
+    lea     rcx, [r13 + 4096]           ; header page must be identity-mapped
+    cmp     rcx, [rel g_map_limit]      ; (4 GiB without pdpe1gb, else 512 GiB)
+    ja      .err_unmapped
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
     mov     r15, [rel g_cmd_model_size]
@@ -180,6 +181,10 @@ kernel_main:
 .cmd_have_size:
     test    r15, r15
     jz      .err_model
+    mov     rcx, [rel g_map_limit]
+    sub     rcx, r13                    ; bytes mapped from r13 on (>= 4096)
+    cmp     r15, rcx                    ; whole model must be mapped (no wrap)
+    ja      .err_unmapped
     lea     r14, [r13 + r15]
     lea     rax, [rel src_cmdline]
     mov     [rel g_mod_src_ptr], rax
@@ -190,14 +195,18 @@ kernel_main:
     test    rax, rax
     jz      .err_no_module
     mov     r13, rax
-    mov     rax, 0x8000000000           ; 512 GiB identity-map limit
-    cmp     r13, rax
-    jae     .err_no_module
+    lea     rcx, [r13 + 4096]           ; header page must be identity-mapped
+    cmp     rcx, [rel g_map_limit]      ; (4 GiB without pdpe1gb, else 512 GiB)
+    ja      .err_unmapped
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
     mov     r15, [r13 + HDR_FILE_SIZE]
     test    r15, r15
     jz      .err_model
+    mov     rcx, [rel g_map_limit]
+    sub     rcx, r13                    ; bytes mapped from r13 on (>= 4096)
+    cmp     r15, rcx                    ; whole model must be mapped (no wrap)
+    ja      .err_unmapped
     lea     r14, [r13 + r15]
     lea     rax, [rel src_nvdimm]
     mov     [rel g_mod_src_ptr], rax
@@ -647,6 +656,9 @@ kernel_main:
     jmp     .fatal
 .err_oom:
     lea     rdi, [rel msg_err_oom]
+    jmp     .fatal
+.err_unmapped:
+    lea     rdi, [rel msg_err_unmapped]
     jmp     .fatal
 .err_model:
     lea     rdi, [rel msg_err_model]
@@ -1881,6 +1893,7 @@ msg_err_mod:    db "[FATAL] No .asmbin model found (pass -initrd, model_addr=, o
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+msg_err_unmapped: db "[FATAL] Model lies above the identity-mapped range (4 GiB without CPU flag pdpe1gb, 512 GiB max); expose pdpe1gb to the VM (e.g. -cpu host or +pdpe1gb)", 10, 0
 
 ; ============================================================================
 ; Kernel State (.bss)

@@ -18,6 +18,7 @@ default rel
 %endif
 
 extern pml4_table
+extern g_map_limit
 extern gdt64_ptr
 extern idt64_ptr
 extern enable_avx_fpu
@@ -370,7 +371,7 @@ acpi_find_table:
 
 .have_rsdp:
     mov     rbx, rax                    ; rbx = RSDP ptr
-    mov     r10, 0x8000000000           ; 512 GiB identity-map limit
+    mov     r10, [rel g_map_limit]      ; identity-map end (4 GiB w/o pdpe1gb, else 512 GiB)
     ; Check ACPI revision >= 2 and valid XSDT < 512 GiB
     cmp     byte [rbx + 15], 2
     jb      .use_rsdt
