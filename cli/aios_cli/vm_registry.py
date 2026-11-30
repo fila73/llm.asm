@@ -50,6 +50,7 @@ class VmProfile:
     approx_ram_gb: float
     ctx_max: int = 40960
     default_system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    tool_result_bytes: int = 2048  # default tool-output budget; bounded by prefill time
 
 
 VM_PROFILES: tuple[VmProfile, ...] = (
@@ -62,6 +63,7 @@ VM_PROFILES: tuple[VmProfile, ...] = (
         mode_group="small",
         approx_ram_gb=3.0,
         ctx_max=2048,
+        tool_result_bytes=760,
     ),
     VmProfile(
         vmid=252,

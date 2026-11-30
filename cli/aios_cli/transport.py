@@ -260,6 +260,10 @@ SERIAL_MAX_BYTES = 16383  # OS LINE_BUF_SIZE 16384 minus the terminating NUL
 SERIAL_SEND_CHUNK = 64
 SERIAL_ECHO_WINDOW = 256
 SERIAL_ECHO_STALL = 10.0
+# The guest prints nothing while it prefills the line it just received, so the idle
+# timeout must allow for it. ~50 s/KiB was estimated on VM 252; 120 leaves margin for
+# the slower VMs (not measured there).
+SERIAL_PREFILL_S_PER_KIB = 120.0
 
 
 def prepare_serial_line(prompt: str, max_bytes: int = SERIAL_MAX_BYTES) -> tuple[str, bool, bool]:
@@ -355,8 +359,13 @@ def _build_remote_relay_script(
     payload_b64: str,
     timeout: float,
     max_total_timeout: float = 1800.0,
+    prefill_allowance: float = 0.0,
 ) -> str:
-    """Build a self-contained Python UNIX-socket relay script for Proxmox host."""
+    """Build a self-contained Python UNIX-socket relay script for Proxmox host.
+
+    `prefill_allowance` seconds of silence after the send are tolerated on top of the
+    idle `timeout` (the guest is silent during prefill); the total timeout still applies.
+    """
     sock_path = f"/var/run/qemu-server/{vmid}.serial0"
     return f"""
 import base64, select, socket, sys, time
@@ -365,6 +374,7 @@ sock_path = {sock_path!r}
 payload = base64.b64decode({payload_b64!r})
 idle_timeout = {timeout!r}
 max_total_timeout = {max_total_timeout!r}
+prefill_allowance = {float(prefill_allowance)!r}
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(5.0)
@@ -427,7 +437,9 @@ while sent < len(data):
             )
 
 now = time.monotonic()
-idle_deadline = now + idle_timeout
+# Silence is tolerated until the prefill window is over, then for idle_timeout.
+prefill_until = now + prefill_allowance
+idle_deadline = prefill_until + idle_timeout
 total_deadline = now + max_total_timeout
 
 while True:
@@ -448,7 +460,7 @@ while True:
         continue
     if not chunk:
         break
-    idle_deadline = time.monotonic() + idle_timeout
+    idle_deadline = max(time.monotonic(), prefill_until) + idle_timeout
     buf.extend(chunk)
     out.write(chunk)
     out.flush()
@@ -497,8 +509,9 @@ class BareMetalSerialTransport:
     ) -> TurnResult:
         """Send one command/prompt line and stream output until `asm-llm> ` returns."""
         payload_b64 = base64.b64encode(line.encode("utf-8")).decode("ascii")
+        prefill_allowance = len(line.encode("utf-8")) / 1024.0 * SERIAL_PREFILL_S_PER_KIB
         script = _build_remote_relay_script(
-            self.vmid, payload_b64, self.timeout, self.max_total_timeout
+            self.vmid, payload_b64, self.timeout, self.max_total_timeout, prefill_allowance
         )
 
         start = time.monotonic()

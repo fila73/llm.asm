@@ -70,6 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-approve mutating local tools (write_file, powershell)",
     )
     parser.add_argument(
+        "--tool-bytes",
+        type=int,
+        default=None,
+        help="Max bytes of one tool result sent to the model (default: per VM, 760 for VM 250, else 2048)",
+    )
+    parser.add_argument(
         "--cwd",
         default=None,
         help="Working directory for local tools (default: current directory)",
@@ -163,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         system_prompt=system_prompt,
         coop_enabled=not args.no_coop,
         proxmox=proxmox,
+        tool_result_bytes=args.tool_bytes,
     )
 
     if args.mode:

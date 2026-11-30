@@ -37,7 +37,12 @@ from .markdown_view import (
     split_think_and_answer,
 )
 from .tools import (
+    TOOL_RESULT_BYTES_DEFAULT,
+    TOOL_RESULT_BYTES_MAX,
+    TOOL_RESULT_BYTES_MIN,
+    TOOL_RESULT_BYTES_SMALL,
     TOOL_SPECS,
+    clamp_tool_result_bytes,
     ToolCall,
     ToolExecutor,
     ToolResult,
@@ -81,7 +86,7 @@ LOCAL_COMMANDS: dict[str, str] = {
     "/save": "Uloží celou konverzaci jako Markdown (/save [soubor.md])",
     "/export": "Uloží JSON přepis konverzace (/export [soubor.json])",
     "/file": "Načte lokální soubor jako prompt (/file <cesta>)",
-    "/tools": "Ovládání lokálních nástrojů (/tools [on|off|auto|ask|list])",
+    "/tools": "Ovládání lokálních nástrojů (/tools [on|off|auto|ask|list|bytes [N|auto]])",
     "/workflow": "Ovládání multi-round workflow (/workflow [on|fast|off|status])",
     "/system": "Nastaví nebo zobrazí system prompt (/system [text|default|off])",
     "/vm": "Zobrazí registrované VM nebo přepne aktivní VM (/vm [id|alias|list])",
@@ -316,6 +321,7 @@ class AiosReplApp:
         system_prompt: str | None = None,
         coop_enabled: bool = True,
         proxmox: ProxmoxControllerProtocol | None = None,
+        tool_result_bytes: int | None = None,
     ) -> None:
         if workflow_mode not in {"on", "fast", "off"}:
             raise ValueError(f"Invalid workflow_mode: {workflow_mode!r}")
@@ -377,6 +383,11 @@ class AiosReplApp:
             peer_query_fn=self._tool_peer_query,
             scratch_root=self.scratch.root,
         )
+        # None = follow the active VM's profile; an int is a user override (flag or /tools bytes).
+        self.tool_result_bytes_override: int | None = (
+            clamp_tool_result_bytes(tool_result_bytes) if tool_result_bytes is not None else None
+        )
+        self._apply_tool_result_limit()
         self.tools_primed = False
         self.console = Console(no_color=no_color, highlight=not no_color)
 
@@ -388,6 +399,22 @@ class AiosReplApp:
         else:
             self.model_label = f"Bare-Metal VM {self.transport.vmid}"
             self.ctx_max = 40960 if self.transport.vmid >= 252 else 2048
+
+    def _apply_tool_result_limit(self) -> None:
+        """Set the tool-output budget for the active VM (user override wins)."""
+        if self.tool_result_bytes_override is not None:
+            limit = self.tool_result_bytes_override
+        else:
+            profile = get_vm_profile(self.transport.vmid)
+            if profile is not None:
+                limit = profile.tool_result_bytes
+            else:
+                limit = TOOL_RESULT_BYTES_DEFAULT if self.ctx_max > 2048 else TOOL_RESULT_BYTES_SMALL
+        self.tool_executor.max_result_bytes = limit
+
+    def _tool_line(self, res: ToolResult) -> str:
+        """Format a tool result for the model within the active budget."""
+        return format_tool_result_for_model(res, max_bytes=self.tool_executor.model_line_bytes)
 
     def _clone_transport_for_vm(self, vmid: int) -> SerialTransport:
         if hasattr(self.transport, "clone_for_vm"):
@@ -455,6 +482,7 @@ class AiosReplApp:
         self.ctx_used = 0
         self.tools_primed = False
         self._sync_profile_metadata()
+        self._apply_tool_result_limit()
         try:
             self.vm_status_str = self.transport.vm_status()
         except Exception as exc:
@@ -582,7 +610,7 @@ class AiosReplApp:
                         self.console.print(f"[dim]📄 {file_link_markup(written_path)}[/dim]")
 
             self._print_tool_result(tr)
-            followup_prompt = format_tool_result_for_model(tr)
+            followup_prompt = self._tool_line(tr)
             followup_line, _, _ = prepare_serial_line(followup_prompt)
             if stream_to_console:
                 result = self._stream_peer_line(peer_transport, vmid, followup_prompt, followup_line)
@@ -877,10 +905,29 @@ class AiosReplApp:
             self.session_approved.clear()
             self.console.print("[cyan]Lokální nástroje: vyžadovat potvrzení pro mutující akce.[/cyan]")
             return
+        if sub == "bytes" or sub.startswith("bytes "):
+            value = sub[5:].strip()
+            if value == "auto":
+                self.tool_result_bytes_override = None
+            elif value.isdigit():
+                self.tool_result_bytes_override = clamp_tool_result_bytes(int(value))
+            elif value:
+                self.console.print(
+                    f"[yellow]Použití: /tools bytes [N|auto] (N = {TOOL_RESULT_BYTES_MIN}"
+                    f"–{TOOL_RESULT_BYTES_MAX})[/yellow]"
+                )
+                return
+            self._apply_tool_result_limit()
+            source = "ručně" if self.tool_result_bytes_override is not None else "podle VM"
+            self.console.print(
+                f"[cyan]Limit výstupu nástroje: {self.tool_executor.max_result_bytes} B ({source}).[/cyan]"
+            )
+            return
         if sub in {"", "list"}:
             state = "OFF" if not self.tools_enabled else ("AUTO" if self.auto_approve else "ASK")
             self.console.print(
                 f"[cyan]Tools: {state}[/cyan] · primed={self.tools_primed} · cwd={self.tool_executor.cwd}"
+                f" · výstup≤{self.tool_executor.max_result_bytes} B"
             )
             table = Table(title="Lokální nástroje", border_style="cyan", show_lines=False)
             table.add_column("Nástroj", style="bold cyan", no_wrap=True)
@@ -896,7 +943,7 @@ class AiosReplApp:
                 )
             self.console.print(table)
             return
-        self.console.print("[yellow]Použití: /tools [on|off|auto|ask|list][/yellow]")
+        self.console.print("[yellow]Použití: /tools [on|off|auto|ask|list|bytes [N|auto]][/yellow]")
 
     def _handle_workflow_command(self, arg: str) -> None:
         sub = arg.strip().lower()
@@ -1001,7 +1048,7 @@ class AiosReplApp:
             title="✅ PowerShell" if res.ok else "❌ PowerShell",
         )
         if cmd == "/ps!":
-            self.send_and_render(format_tool_result_for_model(res))
+            self.send_and_render(self._tool_line(res))
 
     def _handle_read_command(self, arg: str) -> None:
         if not arg:
@@ -1135,7 +1182,7 @@ class AiosReplApp:
                 ok=True,
                 output=f"[VM {profile.vmid} · {profile.model}] {res.answer}",
             )
-            self.send_and_render(format_tool_result_for_model(tool_res))
+            self.send_and_render(self._tool_line(tool_res))
 
     def _handle_review_command(self, arg: str) -> None:
         if not self.last_answer:
@@ -1288,7 +1335,7 @@ class AiosReplApp:
                 if raw_path and self.tool_executor.is_in_scratch(raw_path):
                     written_path = self.tool_executor.resolve_path(raw_path)
                     self.console.print(f"[dim]📄 {file_link_markup(written_path)}[/dim]")
-            followup_prompt = format_tool_result_for_model(res)
+            followup_prompt = self._tool_line(res)
             followup_line, _, _ = prepare_serial_line(followup_prompt)
             result, ans_txt, _ = self._stream_turn(
                 followup_line,

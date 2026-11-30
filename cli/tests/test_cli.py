@@ -514,7 +514,7 @@ def test_auto_render_default_and_toggle_and_idle_timeout_script(tmp_path: Path) 
     from aios_cli.transport import _build_remote_relay_script
 
     script = _build_remote_relay_script(252, "aGVsbG8=", timeout=120.0, max_total_timeout=1800.0)
-    assert "idle_deadline = time.monotonic() + idle_timeout" in script
+    assert "idle_deadline = max(time.monotonic(), prefill_until) + idle_timeout" in script
     assert "total_deadline = now + max_total_timeout" in script
 
     parser = build_parser()
@@ -1018,7 +1018,7 @@ def test_relay_script_sends_in_paced_chunks_and_keeps_deadline_invariants() -> N
     assert "select.select([sock]" in script
     assert "echo stalled" in script
     assert "sock.sendall(payload" not in script
-    assert "idle_deadline = time.monotonic() + idle_timeout" in script
+    assert "idle_deadline = max(time.monotonic(), prefill_until) + idle_timeout" in script
     assert "total_deadline = now + max_total_timeout" in script
     # Idle/total deadlines start only after the chunked send finished.
     assert script.index("while sent < len(data)") < script.index("total_deadline = now")

@@ -369,6 +369,91 @@ def truncate_utf8(
     return use_suffix, True
 
 
+# Tool results cost prefill time on the guest (the limit is time, not memory), so the
+# budget is per VM: small for the ctx-2048 VM, larger for the ctx-40960 ones.
+TOOL_RESULT_BYTES_SMALL = 760
+TOOL_RESULT_BYTES_DEFAULT = 2048
+TOOL_RESULT_BYTES_MIN = 256
+TOOL_RESULT_BYTES_MAX = 8192
+# Room for `<tool_response>[name status] ` + `</tool_response>` around the result.
+TOOL_LINE_OVERHEAD_BYTES = 140
+
+
+def clamp_tool_result_bytes(value: int) -> int:
+    """Clamp a requested tool-result budget to the supported range."""
+    return max(TOOL_RESULT_BYTES_MIN, min(TOOL_RESULT_BYTES_MAX, int(value)))
+
+
+def truncate_head_tail(text: str, max_bytes: int, head_ratio: float = 0.6) -> tuple[str, bool]:
+    """Keep the head and the tail of `text` within `max_bytes` UTF-8 bytes.
+
+    The dropped middle is replaced by ` ...[truncated N B]... `. Falls back to
+    head-only truncation when the budget is too small for a useful tail.
+    """
+    encoded = text.encode("utf-8")
+    total = len(encoded)
+    if total <= max_bytes:
+        return text, False
+    if max_bytes <= 0:
+        return "", True
+    # Size the marker for the worst case (N = total), then fill in the real N.
+    room = max_bytes - len(f" ...[truncated {total} B]... ".encode("utf-8"))
+    if room < 32:
+        return truncate_utf8(text, max_bytes)
+    head_n = int(room * head_ratio)
+    tail_n = room - head_n
+    head = encoded[:head_n].decode("utf-8", errors="ignore")
+    tail = encoded[total - tail_n :].decode("utf-8", errors="ignore")
+    dropped = total - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
+    return f"{head} ...[truncated {dropped} B]... {tail}", True
+
+
+_PYTEST_SUMMARY_RE = re.compile(
+    r"^=*\s*(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b.*"
+    r"|no tests ran) in [\d.]+s\b.*?=*$"
+)
+_PYTEST_BLOCK_RE = re.compile(r"^_{3,} .+ _{3,}$")
+_PYTEST_SECTION_RE = re.compile(r"^={3,} .+ ={3,}$")
+
+
+def summarize_pytest_output(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Reduce pytest output to the first failure block followed by the summary line.
+
+    The summary line always survives and stays last. Without a recognisable summary
+    line the output is only cut head+tail. Returns `(text, truncated)`.
+    """
+    lines = text.splitlines()
+    summary_idx = next(
+        (i for i in range(len(lines) - 1, -1, -1) if _PYTEST_SUMMARY_RE.match(lines[i].strip())),
+        None,
+    )
+    if summary_idx is None:
+        return truncate_head_tail(text, max_bytes)
+    summary = lines[summary_idx].strip().strip("=").strip()
+    blocks = [i for i in range(summary_idx) if _PYTEST_BLOCK_RE.match(lines[i].strip())]
+    if not blocks:
+        out, cut = truncate_head_tail(summary, max_bytes)
+        return out, cut
+    start = blocks[0]
+    end = next(
+        (
+            i
+            for i in range(start + 1, summary_idx)
+            if _PYTEST_BLOCK_RE.match(lines[i].strip()) or _PYTEST_SECTION_RE.match(lines[i].strip())
+        ),
+        summary_idx,
+    )
+    body = "\n".join(lines[start:end]).strip()
+    more = len(blocks) - 1
+    tail = f"\n[+{more} more not shown]\n{summary}" if more else f"\n{summary}"
+    body_budget = max_bytes - len(tail.encode("utf-8"))
+    if body_budget < 32:
+        out, _ = truncate_head_tail(summary, max_bytes)
+        return out, True
+    body_out, body_cut = truncate_head_tail(body, body_budget)
+    return body_out + tail, body_cut or more > 0
+
+
 def _normalize_arguments(args: dict[str, Any]) -> dict[str, Any]:
     """Normalize common LLM argument aliases into canonical parameter names."""
     normalized: dict[str, Any] = {}
@@ -598,7 +683,7 @@ class ToolExecutor:
     def __init__(
         self,
         cwd: Path | None = None,
-        max_result_bytes: int = 760,
+        max_result_bytes: int = TOOL_RESULT_BYTES_SMALL,
         peer_query_fn: Callable[[str, str], str] | None = None,
         scratch_root: Path | None = None,
         max_peer_prompt_bytes: int = PEER_PROMPT_BYTES,
@@ -611,6 +696,11 @@ class ToolExecutor:
         self.max_peer_prompt_bytes = max_peer_prompt_bytes
         self.pytest_timeout = pytest_timeout
         self.search_seconds = _MAX_SEARCH_SECONDS
+
+    @property
+    def model_line_bytes(self) -> int:
+        """Byte budget of the whole `<tool_response>` line sent to the model."""
+        return self.max_result_bytes + TOOL_LINE_OVERHEAD_BYTES
 
     def is_in_workspace(self, path: str | Path) -> bool:
         """Return True iff `path` resolves inside `self.cwd` or `self.scratch_root`."""
@@ -725,7 +815,7 @@ class ToolExecutor:
         cap_note = f" truncated>{_MAX_READ_BYTES}" if capped else ""
         header = f"[file={target.name} lines={len(lines)} bytes={byte_size}{cap_note}]"
         payload = f"{header}\n{body}" if body else header
-        out, truncated = truncate_utf8(payload, self.max_result_bytes)
+        out, truncated = truncate_head_tail(payload, self.max_result_bytes)
         return ToolResult(name="read_file", ok=True, output=out, truncated=truncated or capped)
 
     @_refuse_paths
@@ -779,7 +869,7 @@ class ToolExecutor:
                 size = entry.stat().st_size
                 formatted.append(f"{entry.name} ({size} B)")
 
-        out, truncated = truncate_utf8("\n".join(formatted), self.max_result_bytes)
+        out, truncated = truncate_head_tail("\n".join(formatted), self.max_result_bytes)
         return ToolResult(name="list_dir", ok=True, output=out, truncated=truncated)
 
     @_refuse_paths
@@ -859,7 +949,7 @@ class ToolExecutor:
         body = "\n".join(previews) if previews else "(no matches)"
         if stopped_early:
             header += f"\n[hledání předčasně ukončeno: {stopped_early}; výsledky jsou neúplné]"
-        out, truncated = truncate_utf8(f"{header}\n{body}", self.max_result_bytes)
+        out, truncated = truncate_head_tail(f"{header}\n{body}", self.max_result_bytes)
         return ToolResult(name="search_text", ok=True, output=out, truncated=truncated)
 
     def powershell(self, command: str, timeout: int = 15) -> ToolResult:
@@ -895,7 +985,7 @@ class ToolExecutor:
             )
 
         summary = f"exit_code={returncode} | stdout={stdout.strip()} | stderr={stderr.strip()}"
-        out, truncated = truncate_utf8(summary, self.max_result_bytes)
+        out, truncated = truncate_head_tail(summary, self.max_result_bytes)
         return ToolResult(
             name="powershell",
             ok=returncode == 0,
@@ -962,7 +1052,7 @@ class ToolExecutor:
 
         parts = [part for part in (stdout.strip(), stderr.strip()) if part]
         combined = "\n".join(parts) if parts else f"exit_code={returncode}"
-        out, truncated = truncate_utf8(combined, self.max_result_bytes)
+        out, truncated = summarize_pytest_output(combined, self.max_result_bytes)
         return ToolResult(
             name="run_pytest",
             ok=returncode == 0,
@@ -1049,7 +1139,7 @@ class ToolExecutor:
             combined_prompt = clean_prompt
 
         reply = self.peer_query_fn(target.strip(), combined_prompt)
-        out, truncated = truncate_utf8(str(reply), self.max_result_bytes)
+        out, truncated = truncate_head_tail(str(reply), self.max_result_bytes)
         return ToolResult(name="ask_vm", ok=True, output=out, truncated=truncated)
 
     def ask_coder(self, prompt: str) -> ToolResult:
@@ -1109,7 +1199,10 @@ class ToolExecutor:
             return ToolResult(name=call.name, ok=False, output=f"Error: {exc}")
 
 
-def format_tool_result_for_model(result: ToolResult, max_bytes: int = 900) -> str:
+def format_tool_result_for_model(
+    result: ToolResult,
+    max_bytes: int = TOOL_RESULT_BYTES_SMALL + TOOL_LINE_OVERHEAD_BYTES,
+) -> str:
     """Format a `ToolResult` as a single `<tool_response>` line <= `max_bytes` UTF-8 bytes."""
     normalized = (
         result.output.replace("\r\n", " | ")
@@ -1120,6 +1213,6 @@ def format_tool_result_for_model(result: ToolResult, max_bytes: int = 900) -> st
     status = "ok" if result.ok else "error"
     prefix = f"<tool_response>[{result.name} {status}] "
     close_tag = "</tool_response>"
-    budget = max(0, max_bytes - len(close_tag.encode("utf-8")))
-    head, _ = truncate_utf8(prefix + cleaned, budget)
-    return head + close_tag
+    budget = max(0, max_bytes - len(prefix.encode("utf-8")) - len(close_tag.encode("utf-8")))
+    body, _ = truncate_head_tail(cleaned, budget)
+    return prefix + body + close_tag
