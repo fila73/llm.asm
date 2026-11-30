@@ -938,6 +938,19 @@ def test_deploy_superman_script_present_and_lf() -> None:
     assert "255" in text
     assert "0x400000000" in text
     assert "asm-llm-30b-os.iso" in text
+    # Wave 2.3: verified exporter flags, scsi cdrom, 12 GiB RAM (6144 MiB per NUMA node), CT 251 fallback.
+    assert "--out " in text and "--output" not in text
+    assert 'mkdir -p "${MOUNT_DIR}/.tmp"' in text and '--tmp-dir "${MOUNT_DIR}/.tmp"' in text
+    assert "ide2" not in text
+    assert "--scsihw virtio-scsi-pci" in text
+    assert '--scsi0 "${ISO_STORAGE},media=cdrom"' in text
+    assert "--boot order=scsi0" in text and "--balloon 0" in text
+    assert "--memory 12288" in text and "--memory 8192" not in text
+    assert text.count("memory=6144") == 4 and "memory=4096" not in text
+    assert "-m 12288,slots=4" in text
+    assert 'EXPORT_CT="${EXPORT_CT:-251}"' in text
+    assert "trap cleanup_ct EXIT" in text and "pct destroy" in text and "--purge" in text
+    assert "import numpy, requests" in text
 
 
 def test_proxmox_controller_start_vm_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

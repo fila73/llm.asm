@@ -18,6 +18,10 @@ VMID="${VMID:-255}"
 VM_NAME="${VM_NAME:-asm-llm-235b-superman}"
 ISO_STORAGE="${ISO_STORAGE:-local:iso/asm-llm-30b-os.iso}"
 
+EXPORT_CT="${EXPORT_CT:-251}"
+CT_TEMPLATE="${CT_TEMPLATE:-local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst}"
+CT_STORAGE="${CT_STORAGE:-local-lvm}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_EXPORT="${SCRIPT_DIR}/../llm.asm/scripts/export_moe_q4.py"
 if [[ -f "${DEFAULT_EXPORT}" ]]; then
@@ -49,12 +53,55 @@ if ! mountpoint -q "${MOUNT_DIR}"; then
 fi
 
 echo "[2/4] Exporting ${HF_REPO} -> ${MODEL_BIN}..."
-python3 "${EXPORT_SCRIPT}" \
-    --hf-repo "${HF_REPO}" \
-    --output "${MODEL_BIN}" \
-    --workers "${WORKERS}" \
-    --pad-align "${PAD_ALIGN}" \
-    --max-seq-len "${MAX_SEQ_LEN}"
+# Scratch dir for streamed HF shards lives on the big LV, not on the small root FS.
+mkdir -p "${MOUNT_DIR}/.tmp"
+
+CT_CREATED=0
+cleanup_ct() {
+    if [[ "${CT_CREATED}" == "1" ]]; then
+        echo "  Cleaning up export CT ${EXPORT_CT}..."
+        pct stop "${EXPORT_CT}" >/dev/null 2>&1 || true
+        pct destroy "${EXPORT_CT}" --purge >/dev/null 2>&1 || true
+        CT_CREATED=0
+    fi
+}
+trap cleanup_ct EXIT
+
+if python3 -c "import numpy, requests" >/dev/null 2>&1; then
+    python3 "${EXPORT_SCRIPT}" \
+        --hf-repo "${HF_REPO}" \
+        --out "${MODEL_BIN}" \
+        --tmp-dir "${MOUNT_DIR}/.tmp" \
+        --workers "${WORKERS}" \
+        --pad-align "${PAD_ALIGN}" \
+        --max-seq-len "${MAX_SEQ_LEN}"
+else
+    echo "  python3-numpy/requests missing on host; exporting inside temporary CT ${EXPORT_CT}."
+    if pct status "${EXPORT_CT}" >/dev/null 2>&1; then
+        echo "ERROR: CT ${EXPORT_CT} already exists; refusing to reuse/destroy it. Set EXPORT_CT to a free ID." >&2
+        exit 1
+    fi
+    pct create "${EXPORT_CT}" "${CT_TEMPLATE}" \
+        --hostname aios-export \
+        --cores "${WORKERS}" \
+        --memory 16384 \
+        --rootfs "${CT_STORAGE}:8" \
+        --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+        --mp0 "${MOUNT_DIR},mp=${MOUNT_DIR}" \
+        --unprivileged 0
+    CT_CREATED=1
+    pct start "${EXPORT_CT}"
+    pct exec "${EXPORT_CT}" -- bash -c "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-numpy python3-requests"
+    pct push "${EXPORT_CT}" "${EXPORT_SCRIPT}" /root/export_moe_q4.py
+    pct exec "${EXPORT_CT}" -- python3 /root/export_moe_q4.py \
+        --hf-repo "${HF_REPO}" \
+        --out "${MODEL_BIN}" \
+        --tmp-dir "${MOUNT_DIR}/.tmp" \
+        --workers "${WORKERS}" \
+        --pad-align "${PAD_ALIGN}" \
+        --max-seq-len "${MAX_SEQ_LEN}"
+    cleanup_ct
+fi
 
 FILE_SIZE="$(stat -c '%s' "${MODEL_BIN}")"
 if (( FILE_SIZE % PAD_ALIGN != 0 )); then
@@ -64,7 +111,7 @@ fi
 echo "  Exported ${MODEL_BIN} (${FILE_SIZE} bytes)."
 
 echo "[3/4] Creating Proxmox VM ${VMID} (${VM_NAME})..."
-QEMU_ARGS="-machine pc,nvdimm=on -m 8192,slots=4,maxmem=160G -object memory-backend-file,id=nvmem0,share=off,mem-path=${MODEL_BIN},size=${FILE_SIZE},align=2M,host-nodes=0-1,policy=interleave,prealloc=on,prealloc-threads=12 -device nvdimm,id=nv0,memdev=nvmem0,addr=0x400000000"
+QEMU_ARGS="-machine pc,nvdimm=on -m 12288,slots=4,maxmem=160G -object memory-backend-file,id=nvmem0,share=off,mem-path=${MODEL_BIN},size=${FILE_SIZE},align=2M,host-nodes=0-1,policy=interleave,prealloc=on,prealloc-threads=12 -device nvdimm,id=nv0,memdev=nvmem0,addr=0x400000000"
 
 if qm status "${VMID}" >/dev/null 2>&1; then
     echo "  VM ${VMID} already exists; updating configuration."
@@ -75,11 +122,13 @@ if qm status "${VMID}" >/dev/null 2>&1; then
         --sockets 2 \
         --cores 6 \
         --numa 1 \
-        --memory 8192 \
-        --numa0 "cpus=0-5,memory=4096,hostnodes=0,policy=bind" \
-        --numa1 "cpus=6-11,memory=4096,hostnodes=1,policy=bind" \
-        --boot order=ide2 \
-        --ide2 "${ISO_STORAGE},media=cdrom" \
+        --memory 12288 \
+        --numa0 "cpus=0-5,memory=6144,hostnodes=0,policy=bind" \
+        --numa1 "cpus=6-11,memory=6144,hostnodes=1,policy=bind" \
+        --scsihw virtio-scsi-pci \
+        --scsi0 "${ISO_STORAGE},media=cdrom" \
+        --boot order=scsi0 \
+        --balloon 0 \
         --serial0 socket \
         --vga std \
         --onboot 0 \
@@ -92,11 +141,13 @@ else
         --sockets 2 \
         --cores 6 \
         --numa 1 \
-        --memory 8192 \
-        --numa0 "cpus=0-5,memory=4096,hostnodes=0,policy=bind" \
-        --numa1 "cpus=6-11,memory=4096,hostnodes=1,policy=bind" \
-        --boot order=ide2 \
-        --ide2 "${ISO_STORAGE},media=cdrom" \
+        --memory 12288 \
+        --numa0 "cpus=0-5,memory=6144,hostnodes=0,policy=bind" \
+        --numa1 "cpus=6-11,memory=6144,hostnodes=1,policy=bind" \
+        --scsihw virtio-scsi-pci \
+        --scsi0 "${ISO_STORAGE},media=cdrom" \
+        --boot order=scsi0 \
+        --balloon 0 \
         --serial0 socket \
         --vga std \
         --onboot 0 \
