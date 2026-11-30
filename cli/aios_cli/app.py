@@ -65,6 +65,7 @@ from .vm_registry import (
     list_vm_profiles,
     resolve_vm_target,
 )
+from .trio import TrioPipeline, TrioRunResult
 from .workflow import (
     build_llm_sanity_prompt,
     build_retry_prompt,
@@ -87,6 +88,7 @@ LOCAL_COMMANDS: dict[str, str] = {
     "/delegate": "Pošle úkol jiné VM (/delegate <target> <úkol>, /delegate! vloží výsledek)",
     "/review": "Pošle poslední odpověď/kód ke kontrole jiné VM (/review [target])",
     "/mode": "Přepne skupinu VM na Proxmoxu (/mode [status|trio|superman])",
+    "/trio": "Deterministický pipeline 254 spec -> 253 kód -> pytest -> 254 review (/trio <úkol>)",
     "/cwd": "Zobrazí nebo změní pracovní adresář nástrojů (/cwd [cesta])",
     "/scratch": "Správa sdíleného scratch/ prostoru (/scratch [list|path|clean [all]])",
     "/notes": "Sdílené poznámky v scratch/notes.md (/notes [show|add <text>|clear])",
@@ -1444,6 +1446,13 @@ class AiosReplApp:
             self._handle_mode_command(arg)
             return True
 
+        if cmd == "/trio":
+            if not arg:
+                self.console.print("[yellow]Použití: /trio <úkol>[/yellow]")
+            else:
+                self.run_trio(arg)
+            return True
+
         if stripped.startswith("@"):
             target_token = parts[0][1:]
             if not target_token:
@@ -1751,6 +1760,19 @@ class AiosReplApp:
                 self.temp = float(m.group(1))
                 self.topp = float(m.group(2))
                 self.seed = m.group(3)
+
+    def run_trio(self, task: str) -> TrioRunResult:
+        """Run the deterministic spec -> code -> pytest -> review pipeline for `task`."""
+        return TrioPipeline(self).run(task)
+
+    def run_trio_once(self, task: str) -> int:
+        """Non-interactive `--trio`: return 0 when the final pytest passed, else 1."""
+        try:
+            self._apply_initial_sampling()
+            return 0 if self.run_trio(task).passed else 1
+        except Exception as exc:
+            self.console.print(f"[red]Chyba: {exc}[/red]")
+            return 1
 
     def run_once(self, prompt: str) -> int:
         """Run a single prompt non-interactively and exit."""

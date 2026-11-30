@@ -405,3 +405,173 @@ def test_is_pure_tool_call_text_and_suppressed_markdown_rule(tmp_path: Path) -> 
     # Only the final markdown reply prints the "Markdown" rule, not the pure tool_call turn.
     assert rendered.count("Markdown") == 1
     assert "Final Answer" in rendered
+
+
+# ---------------------------------------------------------------------------
+# Wave 1.3: deterministic /trio pipeline
+# ---------------------------------------------------------------------------
+
+import json
+
+from aios_cli import __main__ as cli_main
+from aios_cli.trio import (
+    TRIO_PROMPT_BYTES,
+    extract_python_files_from_response,
+    review_has_critical_issues,
+)
+
+_SOL_OK = "def add(a, b):\n    return a + b\n"
+_SOL_BAD = "def add(a, b):\n    return a - b\n"
+_TEST = "from solution import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+
+
+def _write_call(rel: str, name: str, content: str) -> str:
+    payload = {"name": "write_file", "arguments": {"path": f"{rel}/{name}", "content": content}}
+    return f"<tool_call>{json.dumps(payload)}</tool_call>"
+
+
+def _run_rel(tmp_path: Path) -> str:
+    runs = sorted((tmp_path / "scratch").iterdir())
+    return runs[-1].relative_to(tmp_path).as_posix()
+
+
+
+def _prime(app, transport, spec_vm_answers, coder_answers_fn):
+    """Preload peers; coder answers are built lazily once the run dir name is known."""
+    spec_peer = transport.clone_for_vm(254)
+    coder_peer = transport.clone_for_vm(253)
+    spec_peer.canned_responses = list(spec_vm_answers)
+    original = app.scratch.create_run_dir
+
+    def create_and_prime(task: str):
+        run_dir = original(task)
+        rel = run_dir.relative_to(app.cwd).as_posix()
+        coder_peer.canned_responses = coder_answers_fn(rel)
+        return run_dir
+
+    app.scratch.create_run_dir = create_and_prime
+    return spec_peer, coder_peer
+
+
+def test_trio_extract_files_and_review_verdict_helpers() -> None:
+    labeled = (
+        "### solution.py\n```python\ndef f():\n    return 1\n```\n"
+        "**test_solution.py**\n```python\nfrom solution import f\n\ndef test_f():\n    assert f() == 1\n```\n"
+    )
+    files = extract_python_files_from_response(labeled)
+    assert set(files) == {"solution.py", "test_solution.py"}
+    assert "def f()" in files["solution.py"] and "def test_f" in files["test_solution.py"]
+
+    unlabeled = "```python\ndef g(): return 2\n```\n```python\ndef test_g():\n    pass\n```"
+    files2 = extract_python_files_from_response(unlabeled)
+    assert "def g()" in files2["solution.py"] and "def test_g" in files2["test_solution.py"]
+    assert extract_python_files_from_response("no code here") == {}
+
+    assert review_has_critical_issues("VERDICT: CRITICAL\n- off by one")
+    assert not review_has_critical_issues("VERDICT: OK\nNo critical issues.")
+    assert review_has_critical_issues("Critical: division by zero unhandled")
+    assert not review_has_critical_issues("No critical issues found; minor style nits.")
+
+
+def test_trio_happy_path(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    spec_peer, coder_peer = _prime(
+        app,
+        transport,
+        ["spec: add(a, b) returns sum", "VERDICT: OK\nLooks fine."],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Done.",
+        ],
+    )
+    result = app.run_trio("Napiš funkci add")
+    assert result.passed
+    assert result.pytest_fix_iterations == 0
+    assert not result.review_critical and not result.review_fix_applied
+    for p in (result.spec_path, result.solution_path, result.test_path, result.review_path):
+        assert p.is_file()
+    assert "sum" in result.spec_path.read_text(encoding="utf-8")
+    assert "/clear" in spec_peer.sent_lines and "/clear" in coder_peer.sent_lines
+    assert all(len(line.encode("utf-8")) <= TRIO_PROMPT_BYTES + 150 for line in spec_peer.sent_lines + coder_peer.sent_lines)
+    out = buf.getvalue()
+    assert "pytest prošel" in out and "review.md" in out and "solution.py" in out
+
+
+def test_trio_pytest_fail_fix_then_pass(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    spec_peer, coder_peer = _prime(
+        app,
+        transport,
+        ["spec", "VERDICT: OK"],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_BAD),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Initial version done.",
+            # fix iteration 1: answer in a fenced block only (fallback extraction path)
+            f"Fixed:\n### solution.py\n```python\n{_SOL_OK}```\n",
+        ],
+    )
+    result = app.run_trio("add")
+    assert result.passed
+    assert result.pytest_fix_iterations == 1
+    assert "return a + b" in result.solution_path.read_text(encoding="utf-8")
+    assert any("pytest FAILED" in line for line in coder_peer.sent_lines)
+
+
+def test_trio_critical_review_triggers_single_fix(tmp_path: Path) -> None:
+    app, transport, buf = _make_test_app(tmp_path)
+    sol_v2 = "def add(a, b):\n    return b + a\n"
+    spec_peer, coder_peer = _prime(
+        app,
+        transport,
+        ["spec", "VERDICT: CRITICAL\n- add ignores types"],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST),
+            "Done.",
+            _write_call(rel, "solution.py", sol_v2),
+            "Fixed per review.",
+        ],
+    )
+    result = app.run_trio("add")
+    assert result.review_critical and result.review_fix_applied
+    assert result.passed
+    assert "b + a" in result.solution_path.read_text(encoding="utf-8")
+    assert any("Reviewer found critical" in line for line in coder_peer.sent_lines)
+    assert "kritické chyby, opraveno" in buf.getvalue()
+
+
+def test_trio_cli_flag_runs_pipeline_and_exit_code(tmp_path: Path, monkeypatch) -> None:
+    class PrimedApp(cli_main.AiosReplApp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.console = Console(file=StringIO(), no_color=True, width=120)
+            _prime(
+                self,
+                self.transport,
+                ["spec", "VERDICT: OK"],
+                lambda rel: [
+                    _write_call(rel, "solution.py", _SOL_OK),
+                    _write_call(rel, "test_solution.py", _TEST),
+                    "Done.",
+                ],
+            )
+
+    monkeypatch.setattr(cli_main, "AiosReplApp", PrimedApp)
+    args = cli_main.build_parser().parse_args(["--mock", "--trio", "add", "--cwd", str(tmp_path)])
+    assert args.trio == "add"
+    rc = cli_main.main(["--mock", "--trio", "add", "--cwd", str(tmp_path)])
+    assert rc == 0
+    rel = _run_rel(tmp_path)
+    assert (tmp_path / rel / "solution.py").is_file()
+    assert (tmp_path / rel / "review.md").is_file()
+
+
+def test_trio_local_command_registered_and_usage(tmp_path: Path) -> None:
+    from aios_cli.app import LOCAL_COMMANDS
+
+    assert "/trio" in LOCAL_COMMANDS
+    app, transport, buf = _make_test_app(tmp_path)
+    assert app.handle_input("/trio") is True
+    assert "Použití: /trio" in buf.getvalue()

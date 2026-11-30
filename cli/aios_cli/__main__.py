@@ -25,6 +25,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--user", default="root", help="SSH username (default: root)")
     parser.add_argument("--vmid", type=int, default=250, help="Proxmox VM ID (default: 250)")
     parser.add_argument("--once", default=None, help="Send a single prompt and exit")
+    parser.add_argument(
+        "--trio",
+        default=None,
+        metavar="TASK",
+        help="Run the deterministic /trio pipeline (254 spec, 253 code, pytest, 254 review) and exit",
+    )
     parser.add_argument("--raw", action="store_true", help="Disable Markdown rendering and show raw output")
     parser.add_argument(
         "--no-auto-render",
@@ -167,6 +173,8 @@ def main(argv: list[str] | None = None) -> int:
             app.console.print(f"[red]Chyba přepnutí režimu '{args.mode}': {exc}[/red]")
             return 1
 
+    if args.trio is not None:
+        return app.run_trio_once(args.trio)
     if args.once is not None:
         return app.run_once(args.once)
     return app.run_repl()
