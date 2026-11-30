@@ -42,6 +42,24 @@ if [[ ! -f "${EXPORT_SCRIPT}" ]]; then
     exit 1
 fi
 
+# Refuse to touch an unrelated or running VM. Called before the long export and again before reconfiguring.
+check_existing_vm() {
+    local current_name
+    if ! qm status "${VMID}" >/dev/null 2>&1; then
+        return 0
+    fi
+    current_name="$(qm config "${VMID}" | awk '/^name:/ {print $2}')"
+    if [[ "${current_name}" != "${VM_NAME}" && "${FORCE_RECONFIGURE}" != "1" ]]; then
+        echo "ERROR: VM ${VMID} exists with name '${current_name}', expected '${VM_NAME}'. Refusing to reconfigure (FORCE_RECONFIGURE=1 to override)." >&2
+        exit 1
+    fi
+    if qm status "${VMID}" | grep -q 'status: running'; then
+        echo "ERROR: VM ${VMID} is running; stop it before reconfiguring." >&2
+        exit 1
+    fi
+}
+check_existing_vm
+
 echo "[1/4] Provisioning ${LV_SIZE} thin LV ${VG_NAME}/${LV_NAME} on pool ${THIN_POOL}..."
 LV_DEV="/dev/${VG_NAME}/${LV_NAME}"
 if ! lvs "${VG_NAME}/${LV_NAME}" >/dev/null 2>&1; then
@@ -94,14 +112,27 @@ else
         echo "  ${MODEL_BIN} has no valid completion marker (interrupted export?); re-exporting."
     fi
     if python3 -c "import numpy, requests" >/dev/null 2>&1; then
-        python3 "${EXPORT_SCRIPT}"             --hf-repo "${HF_REPO}"             --out "${MODEL_BIN}"             --tmp-dir "${MOUNT_DIR}/.tmp"             --workers "${WORKERS}"             --pad-align "${PAD_ALIGN}"             --max-seq-len "${MAX_SEQ_LEN}"
+        python3 "${EXPORT_SCRIPT}" \
+            --hf-repo "${HF_REPO}" \
+            --out "${MODEL_BIN}" \
+            --tmp-dir "${MOUNT_DIR}/.tmp" \
+            --workers "${WORKERS}" \
+            --pad-align "${PAD_ALIGN}" \
+            --max-seq-len "${MAX_SEQ_LEN}"
     else
         echo "  python3-numpy/requests missing on host; exporting inside temporary CT ${EXPORT_CT}."
         if pct status "${EXPORT_CT}" >/dev/null 2>&1; then
             echo "ERROR: CT ${EXPORT_CT} already exists; refusing to reuse/destroy it. Set EXPORT_CT to a free ID." >&2
             exit 1
         fi
-        pct create "${EXPORT_CT}" "${CT_TEMPLATE}"             --hostname aios-export             --cores "${WORKERS}"             --memory 16384             --rootfs "${CT_STORAGE}:8"             --net0 name=eth0,bridge=vmbr0,ip=dhcp             --mp0 "${MOUNT_DIR},mp=${MOUNT_DIR}"             --unprivileged 0
+        pct create "${EXPORT_CT}" "${CT_TEMPLATE}" \
+            --hostname aios-export \
+            --cores "${WORKERS}" \
+            --memory 16384 \
+            --rootfs "${CT_STORAGE}:8" \
+            --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+            --mp0 "${MOUNT_DIR},mp=${MOUNT_DIR}" \
+            --unprivileged 0
         CT_CREATED=1
         pct start "${EXPORT_CT}"
         echo "  Waiting for CT ${EXPORT_CT} network..."
@@ -119,7 +150,13 @@ else
         fi
         pct exec "${EXPORT_CT}" -- bash -c "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-numpy python3-requests"
         pct push "${EXPORT_CT}" "${EXPORT_SCRIPT}" /root/export_moe_q4.py
-        pct exec "${EXPORT_CT}" -- python3 /root/export_moe_q4.py             --hf-repo "${HF_REPO}"             --out "${MODEL_BIN}"             --tmp-dir "${MOUNT_DIR}/.tmp"             --workers "${WORKERS}"             --pad-align "${PAD_ALIGN}"             --max-seq-len "${MAX_SEQ_LEN}"
+        pct exec "${EXPORT_CT}" -- python3 /root/export_moe_q4.py \
+            --hf-repo "${HF_REPO}" \
+            --out "${MODEL_BIN}" \
+            --tmp-dir "${MOUNT_DIR}/.tmp" \
+            --workers "${WORKERS}" \
+            --pad-align "${PAD_ALIGN}" \
+            --max-seq-len "${MAX_SEQ_LEN}"
         cleanup_ct
     fi
 fi
@@ -159,15 +196,7 @@ VM_OPTS=(
 )
 
 if qm status "${VMID}" >/dev/null 2>&1; then
-    CURRENT_NAME="$(qm config "${VMID}" | awk '/^name:/ {print $2}')"
-    if [[ "${CURRENT_NAME}" != "${VM_NAME}" && "${FORCE_RECONFIGURE}" != "1" ]]; then
-        echo "ERROR: VM ${VMID} exists with name '${CURRENT_NAME}', expected '${VM_NAME}'. Refusing to reconfigure (FORCE_RECONFIGURE=1 to override)." >&2
-        exit 1
-    fi
-    if qm status "${VMID}" | grep -q 'status: running'; then
-        echo "ERROR: VM ${VMID} is running; stop it before reconfiguring." >&2
-        exit 1
-    fi
+    check_existing_vm
     echo "  VM ${VMID} already exists; updating configuration."
     qm set "${VMID}" "${VM_OPTS[@]}"
 else
