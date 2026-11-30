@@ -86,6 +86,26 @@ _INTENT_RULES: tuple[tuple[tuple[str, ...], str, str], ...] = (
         "powershell",
         "Hint: use powershell(command).",
     ),
+    (
+        (
+            "ask_vm",
+            "ask_coder",
+            "ask coder",
+            "ask next",
+            "ask superman",
+            "ask chat",
+            "zeptej se coder",
+            "zeptej se next",
+            "zeptej se superman",
+            "zeptej se chat",
+            "delegate to",
+            "deleguj",
+            "poraď se s coder",
+            "porad se s coder",
+        ),
+        "ask_vm",
+        "Hint: use ask_vm(target,prompt) with target coder, chat, next, or superman.",
+    ),
 )
 
 
@@ -100,7 +120,11 @@ class TaskHints:
     target_file: str = ""
 
 
-def detect_task_hints(prompt: str, cwd: Path) -> TaskHints:
+def detect_task_hints(
+    prompt: str,
+    cwd: Path,
+    coop_enabled: bool = True,
+) -> TaskHints:
     """Detect whether `prompt` needs local tools and extract referenced local entries."""
     lower_prompt = prompt.lower()
     referenced_files: list[str] = []
@@ -120,6 +144,8 @@ def detect_task_hints(prompt: str, cwd: Path) -> TaskHints:
     target_file = referenced_files[0] if referenced_files else (extracted_files[0] if extracted_files else "")
 
     for keywords, tool_name, hint in _INTENT_RULES:
+        if tool_name == "ask_vm" and not coop_enabled:
+            continue
         if any(kw in lower_prompt for kw in keywords):
             return TaskHints(
                 needs_tool=True,
@@ -248,6 +274,8 @@ def build_retry_prompt(
             return f'Call list_dir now using <tool_call> with path "." for: {clean_user}'
         if hints.target_tool == "powershell":
             return f"Call powershell now using <tool_call> with command for: {clean_user}"
+        if hints.target_tool == "ask_vm":
+            return f"Call ask_vm now using <tool_call> with target and prompt for: {clean_user}"
 
     hint_part = f"{hints.suggested_tool_hint} " if hints.suggested_tool_hint else ""
     return (

@@ -506,6 +506,12 @@ console_readline:
     call    ps2_try_getc
     cmp     eax, -1
     jne     .got_char
+    ; RX FIFO empty: flush the deferred hardware cursor update (once per burst)
+    cmp     byte [rel rl_cursor_dirty], 0
+    je      .idle
+    mov     byte [rel rl_cursor_dirty], 0
+    call    vga_update_cursor
+.idle:
     call    bsp_idle_wait
     jmp     .poll
 
@@ -538,8 +544,12 @@ console_readline:
 
     mov     [r12 + rbx], al
     inc     rbx
-    mov     edi, eax
-    call    console_putc
+    ; Echo to COM1 + VGA buffer; defer the 4-VMEXIT CRTC cursor update
+    mov     r9d, eax
+    call    serial_putc
+    movzx   edi, r9b
+    call    vga_putc_utf8
+    mov     byte [rel rl_cursor_dirty], 1
     jmp     .poll
 
 .got_bs:
@@ -776,3 +786,4 @@ utf8_rem:       resd 1
 vga_attr:       resb 1
 ps2_shift:      resb 1
 last_was_cr:    resb 1
+rl_cursor_dirty: resb 1

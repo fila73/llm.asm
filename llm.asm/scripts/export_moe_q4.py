@@ -8,10 +8,12 @@ Streaming HuggingFace / local safetensors exporter for .asmbin v3:
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import struct
 import tempfile
+import threading
 import time
 import numpy as np
 
@@ -267,6 +269,7 @@ def hf_download_file(repo: str, revision: str, filename: str, dst_path: str):
 def build_layout_and_tensor_map(
     cfg: dict,
     tok_len: int,
+    max_seq_len: int,
     quant: str,
     lm_head_quant: str,
     emb_quant: str,
@@ -421,6 +424,7 @@ def build_layout_and_tensor_map(
         "n_kv_heads": n_kv_heads,
         "head_dim": head_dim,
         "vocab_size": vocab_size,
+        "max_seq_len": max_seq_len,
         "rms_norm_eps": rms_norm_eps,
         "rope_theta": rope_theta,
         "tie_emb": tie_emb,
@@ -439,8 +443,49 @@ def build_layout_and_tensor_map(
     return meta, tensor_map
 
 
-def process_shard_file(shard_path: str, out_f, tensor_map: dict, written_tensors: set):
-    with open(shard_path, "rb") as sf:
+def _quantize_and_write_chunk(
+    raw: bytes,
+    dtype: str,
+    chunk_shape: tuple[int, ...],
+    out_f,
+    out_offset: int,
+    kind: str,
+    write_lock: threading.Lock,
+    sem: threading.Semaphore,
+):
+    try:
+        arr = decode_tensor_f32(raw, dtype, chunk_shape)
+        if kind == "f32":
+            packed = arr.astype("<f4", copy=False).tobytes()
+        elif kind == "q4_0":
+            packed = quantize_matrix_q4_0_row_split(arr)
+        elif kind == "q8_0":
+            packed = quantize_matrix_q8_0_row_split(arr)
+        else:
+            raise ValueError(f"Unsupported quant kind: {kind}")
+        with write_lock:
+            out_f.seek(out_offset)
+            out_f.write(packed)
+    finally:
+        sem.release()
+
+
+def process_shard_file(
+    shard_path: str,
+    out_f,
+    tensor_map: dict,
+    written_tensors: set,
+    workers: int = 8,
+    chunk_rows: int = 4096,
+):
+    workers = max(1, workers)
+    max_in_flight = max(workers * 2, 4)
+    sem = threading.Semaphore(max_in_flight)
+    write_lock = threading.Lock()
+    futures = []
+    shard_tensors = []
+
+    with open(shard_path, "rb") as sf, concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         hdr, data_offset = load_safetensors_header(sf)
         for name, tmeta in hdr.items():
             if name == "__metadata__" or name not in tensor_map:
@@ -449,11 +494,86 @@ def process_shard_file(shard_path: str, out_f, tensor_map: dict, written_tensors
             shape = tuple(tmeta["shape"])
             assert shape == expected_shape, f"{name}: got shape {shape}, expected {expected_shape}"
             start, end = tmeta["data_offsets"]
-            sf.seek(data_offset + start)
-            raw = sf.read(end - start)
-            arr = decode_tensor_f32(raw, tmeta["dtype"], shape)
-            quantize_chunked_write(out_f, out_off, arr, kind)
-            written_tensors.add(name)
+            dtype = tmeta["dtype"]
+            shard_tensors.append(name)
+
+            if kind == "f32" or len(shape) != 2:
+                sem.acquire()
+                try:
+                    sf.seek(data_offset + start)
+                    raw = sf.read(end - start)
+                    fut = pool.submit(
+                        _quantize_and_write_chunk,
+                        raw,
+                        dtype,
+                        shape,
+                        out_f,
+                        out_off,
+                        kind,
+                        write_lock,
+                        sem,
+                    )
+                except BaseException:
+                    sem.release()
+                    raise
+                futures.append(fut)
+            else:
+                M, K = shape
+                elem_bytes = 4 if dtype == "F32" else 2
+                row_bytes = K * elem_bytes
+                assert end - start == M * row_bytes, (
+                    f"{name}: byte len {end - start} != expected {M * row_bytes}"
+                )
+                stride = row_stride(K, kind)
+                for r0 in range(0, M, chunk_rows):
+                    r1 = min(M, r0 + chunk_rows)
+                    c_rows = r1 - r0
+                    sem.acquire()
+                    try:
+                        sf.seek(data_offset + start + r0 * row_bytes)
+                        raw = sf.read(c_rows * row_bytes)
+                        fut = pool.submit(
+                            _quantize_and_write_chunk,
+                            raw,
+                            dtype,
+                            (c_rows, K),
+                            out_f,
+                            out_off + r0 * stride,
+                            kind,
+                            write_lock,
+                            sem,
+                        )
+                    except BaseException:
+                        sem.release()
+                        raise
+                    futures.append(fut)
+
+            # Reap completed futures periodically to keep memory bounded and surface errors early
+            if len(futures) >= max_in_flight:
+                still_pending = []
+                for fut in futures:
+                    if fut.done():
+                        fut.result()
+                    else:
+                        still_pending.append(fut)
+                futures = still_pending
+
+        for fut in futures:
+            fut.result()
+
+    written_tensors.update(shard_tensors)
+
+
+def _download_shard(repo: str, revision: str, shard_name: str, tmp_dir: str = None) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=tmp_dir, delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        hf_download_file(repo, revision, shard_name, tmp_path)
+        return tmp_path
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
 def export_moe(
@@ -467,6 +587,8 @@ def export_moe(
     emb_quant: str = "q8_0",
     kv_fp16: bool = True,
     pad_align: int = 0,
+    tmp_dir: str = None,
+    workers: int = 8,
 ):
     assert bool(model_dir) != bool(hf_repo), "Specify exactly one of --model-dir or --hf-repo"
     t0 = time.time()
@@ -492,11 +614,15 @@ def export_moe(
         else:
             shards = ["model.safetensors"]
 
+    if tmp_dir:
+        os.makedirs(tmp_dir, exist_ok=True)
+
     vocab_size = int(cfg["vocab_size"])
     tok_blob = build_tokenizer_blob(tj, vocab_size)
     meta, tensor_map = build_layout_and_tensor_map(
         cfg=cfg,
         tok_len=len(tok_blob),
+        max_seq_len=max_seq_len,
         quant=quant,
         lm_head_quant=lm_head_quant,
         emb_quant=emb_quant,
@@ -516,23 +642,43 @@ def export_moe(
         out.seek(meta["off_tokenizer"])
         out.write(tok_blob)
 
-        for i, shard_name in enumerate(shards):
-            st_t = time.time()
-            if model_dir:
+        if model_dir:
+            for i, shard_name in enumerate(shards):
+                st_t = time.time()
                 shard_path = os.path.join(model_dir, shard_name)
                 print(f"[{i+1}/{len(shards)}] Processing {shard_name}...")
-                process_shard_file(shard_path, out, tensor_map, written_tensors)
-            else:
-                with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tf:
-                    tmp_path = tf.name
+                process_shard_file(shard_path, out, tensor_map, written_tensors, workers=workers)
+                print(f"  done in {time.time() - st_t:.1f}s ({len(written_tensors)}/{len(tensor_map)} tensors)")
+        elif shards:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                next_future = prefetch_pool.submit(_download_shard, hf_repo, revision, shards[0], tmp_dir)
                 try:
-                    print(f"[{i+1}/{len(shards)}] Streaming {hf_repo}/{shard_name}...")
-                    hf_download_file(hf_repo, revision, shard_name, tmp_path)
-                    process_shard_file(tmp_path, out, tensor_map, written_tensors)
+                    for i, shard_name in enumerate(shards):
+                        st_t = time.time()
+                        print(f"[{i+1}/{len(shards)}] Streaming {hf_repo}/{shard_name}...")
+                        tmp_path = next_future.result()
+                        next_future = None
+                        if i + 1 < len(shards):
+                            next_future = prefetch_pool.submit(
+                                _download_shard, hf_repo, revision, shards[i + 1], tmp_dir
+                            )
+                        try:
+                            process_shard_file(
+                                tmp_path, out, tensor_map, written_tensors, workers=workers
+                            )
+                        finally:
+                            if tmp_path and os.path.exists(tmp_path):
+                                os.unlink(tmp_path)
+                        print(f"  done in {time.time() - st_t:.1f}s ({len(written_tensors)}/{len(tensor_map)} tensors)")
                 finally:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-            print(f"  done in {time.time() - st_t:.1f}s ({len(written_tensors)}/{len(tensor_map)} tensors)")
+                    if next_future is not None:
+                        if not next_future.cancel():
+                            try:
+                                leftover = next_future.result()
+                                if leftover and os.path.exists(leftover):
+                                    os.unlink(leftover)
+                            except Exception:
+                                pass
 
         missing = set(tensor_map.keys()) - written_tensors
         assert not missing, f"Missing expected tensors ({len(missing)}): {sorted(missing)[:10]}"
@@ -550,7 +696,7 @@ def export_moe(
             meta["n_kv_heads"],
             meta["head_dim"],
             meta["vocab_size"],
-            max_seq_len,
+            meta["max_seq_len"],
             meta["rms_norm_eps"],
             meta["rope_theta"],
             eos_1,
@@ -593,6 +739,8 @@ def main():
     ap.add_argument("--kv-fp16", dest="kv_fp16", action="store_true", default=True, help="Use FP16 KV-cache (default: True)")
     ap.add_argument("--no-kv-fp16", dest="kv_fp16", action="store_false", help="Use FP32 KV-cache")
     ap.add_argument("--pad-align", type=int, default=0, help="Pad output file size to multiple of N bytes (0 = 64B)")
+    ap.add_argument("--tmp-dir", default=None, help="Temporary directory for streamed HuggingFace shards")
+    ap.add_argument("--workers", type=int, default=8, help="Worker threads for parallel quantization (default: 8)")
     args = ap.parse_args()
 
     export_moe(
@@ -606,6 +754,8 @@ def main():
         emb_quant=args.emb_quant,
         kv_fp16=args.kv_fp16,
         pad_align=args.pad_align,
+        tmp_dir=args.tmp_dir,
+        workers=args.workers,
     )
 
 

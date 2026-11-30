@@ -43,6 +43,7 @@
 %define ASMBIN_VERSION      1
 %define ASMBIN_VERSION_V2   2
 %define ASMBIN_VERSION_V3   3
+%define ASMBIN_VERSION_V4   4
 %define HDR_FLAG_TIED_EMB   1
 %define HDR_FLAG_QK_NORM    2
 %define HDR_FLAG_FP16_SCALES 4
@@ -52,6 +53,13 @@
 %define HDR_FLAG_LM_HEAD_Q8 64
 %define HDR_FLAG_EMB_Q8     128
 %define HDR_FLAG_KV_FP16    256
+%define HDR_FLAG_HYBRID_DELTANET 512
+%define HDR_FLAG_SHARED_EXPERT   1024
+%define HDR_FLAG_ATTN_GATE       2048
+%define HDR_FLAG_RMSNORM_PREADDED 4096
+
+%define LAYER_TYPE_LINEAR_ATTN 0
+%define LAYER_TYPE_FULL_ATTN   1
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -78,6 +86,17 @@
 %define HDR_OFF_LM_HEAD     112
 %define HDR_N_EXPERTS       120
 %define HDR_TOP_K           124
+%define HDR_FULL_ATTN_INTERVAL 128
+%define HDR_ROTARY_DIM      132
+%define HDR_LIN_N_K_HEADS   136
+%define HDR_LIN_N_V_HEADS   140
+%define HDR_LIN_K_HEAD_DIM  144
+%define HDR_LIN_V_HEAD_DIM  148
+%define HDR_LIN_CONV_KERNEL 152
+%define HDR_SHARED_HID_DIM  156
+%define HDR_OFF_LAYER_OFFSETS 160
+%define HDR_OFF_LAYER_TYPES   168
+%define HDR_IN_PROJ_BA_QUANT  176
 
 ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
 %define TOKH_OFF_B2T        0
@@ -99,6 +118,7 @@
 %define TOK_IM_END          151645
 %define TOK_THINK_START     151667
 %define TOK_THINK_END       151668
+%define TOK_SYSTEM          8948
 %define TOK_USER            872
 %define TOK_ASSISTANT       77091
 %define TOK_NL              198
@@ -107,7 +127,7 @@
 ; --- Limits ---
 %define MAX_THREADS         64
 %define WORKER_STACK_SIZE   65536
-%define MAX_PROMPT_TOKENS   8192
+%define MAX_PROMPT_TOKENS   20480
 %define MAX_GEN_TOKENS      8192
 
 ; --- Thread Pool Job Types ---
@@ -115,6 +135,7 @@
 %define TP_JOB_Q4_0         1
 %define TP_JOB_GQA          2
 %define TP_JOB_F32          3
+%define TP_JOB_DELTANET     4
 
 ; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
 %define CTX_MMAP_BASE       0
@@ -187,4 +208,40 @@
 %define CTX_ROW_STRIDE_QDIM 472
 %define CTX_ROW_STRIDE_HID  480
 %define CTX_VERSION         488
-%define CTX_SIZE            512
+; v4 Qwen3-Next metadata fields
+%define CTX_FULL_ATTN_INTERVAL   496
+%define CTX_ROTARY_DIM           504
+%define CTX_LIN_N_K_HEADS        512
+%define CTX_LIN_N_V_HEADS        520
+%define CTX_LIN_K_HEAD_DIM       528
+%define CTX_LIN_V_HEAD_DIM       536
+%define CTX_LIN_CONV_KERNEL      544
+%define CTX_SHARED_HID_DIM       552
+%define CTX_LAYER_OFFSETS_PTR    560
+%define CTX_LAYER_TYPES_PTR      568
+%define CTX_IN_PROJ_BA_QUANT     576
+%define CTX_N_FULL_ATTN          584
+%define CTX_N_LINEAR_ATTN        592
+%define CTX_LIN_KEY_DIM          600
+%define CTX_LIN_VAL_DIM          608
+%define CTX_LIN_CONV_DIM         616
+%define CTX_LIN_QKVZ_DIM         624
+%define CTX_ROW_STRIDE_VAL_DIM   632
+%define CTX_ROW_STRIDE_SHID      640
+%define CTX_DN_CONV_LAYER_BYTES  648
+%define CTX_DN_REC_LAYER_BYTES   656
+; v4 contiguous arena pointers (13 qwords, relocated when version == 4)
+%define CTX_BUF_ATTN_GATE        664
+%define CTX_BUF_DN_QKVZ          672
+%define CTX_BUF_DN_BA            680
+%define CTX_BUF_DN_BETA          688
+%define CTX_BUF_DN_DECAY         696
+%define CTX_BUF_DN_OUT           704
+%define CTX_BUF_DN_CONV_STATE    712
+%define CTX_BUF_DN_REC_STATE     720
+%define CTX_BUF_SHARED_GATE      728
+%define CTX_BUF_SHARED_UP        736
+%define CTX_BUF_SHARED_OUT       744
+%define CTX_BUF_LAYER_FULL_IDX   752
+%define CTX_BUF_LAYER_LIN_IDX    760
+%define CTX_SIZE                 768

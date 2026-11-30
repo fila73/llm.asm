@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 
 @dataclass(slots=True)
@@ -49,7 +49,179 @@ class SerialTransport(Protocol):
         on_chunk: Callable[[str], None] | None = None,
     ) -> TurnResult: ...
 
+    def clone_for_vm(self, vmid: int) -> "SerialTransport": ...
+
     def vm_status(self) -> str: ...
+
+
+class ProxmoxControllerProtocol(Protocol):
+    """Interface for querying and managing Proxmox VE VMs."""
+
+    host: str
+    user: str
+
+    def list_vms(self) -> dict[int, dict[str, Any]]: ...
+
+    def host_free_mem_gb(self) -> float: ...
+
+    def start_vm(self, vmid: int) -> None: ...
+
+    def stop_vm(self, vmid: int, timeout_s: int = 30) -> None: ...
+
+
+def parse_qm_list(output: str) -> dict[int, dict[str, Any]]:
+    """Parse `qm list` output into `{vmid: {vmid, name, status, mem_mb}}`."""
+    vms: dict[int, dict[str, Any]] = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.upper().startswith("VMID"):
+            continue
+        parts = line.split()
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        vmid = int(parts[0])
+        name = parts[1]
+        status = parts[2].lower()
+        try:
+            mem_mb = int(float(parts[3]))
+        except ValueError:
+            mem_mb = 0
+        vms[vmid] = {
+            "vmid": vmid,
+            "name": name,
+            "status": status,
+            "mem_mb": mem_mb,
+        }
+    return vms
+
+
+def parse_free_mem_gb(output: str) -> float:
+    """Parse `free -m` output and return available (or free) host memory in GiB."""
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("Mem:"):
+            continue
+        parts = line.split()
+        # `Mem: total used free shared buff/cache available`
+        if len(parts) >= 7:
+            mem_mb = float(parts[6])
+        elif len(parts) >= 4:
+            mem_mb = float(parts[3])
+        else:
+            raise ValueError(f"Unexpected free -m Mem line: {line!r}")
+        return round(mem_mb / 1024.0, 2)
+    raise ValueError("Could not find 'Mem:' line in free -m output")
+
+
+class ProxmoxController:
+    """SSH-based controller for Proxmox VE `qm` and host memory queries."""
+
+    def __init__(
+        self,
+        host: str = "10.0.1.63",
+        user: str = "root",
+        timeout: float = 15.0,
+    ) -> None:
+        self.host = host
+        self.user = user
+        self.timeout = timeout
+
+    @property
+    def target(self) -> str:
+        return f"{self.user}@{self.host}"
+
+    def _ssh_run(self, remote_cmd: list[str], timeout: float | None = None) -> str:
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            self.target,
+            *remote_cmd,
+        ]
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout if timeout is not None else self.timeout,
+        )
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
+            raise RuntimeError(
+                f"Proxmox command {' '.join(remote_cmd)!r} failed (exit {res.returncode}): {err}"
+            )
+        return res.stdout
+
+    def list_vms(self) -> dict[int, dict[str, Any]]:
+        """Run `qm list` on the Proxmox host and parse VM metadata."""
+        out = self._ssh_run(["qm", "list"])
+        return parse_qm_list(out)
+
+    def host_free_mem_gb(self) -> float:
+        """Run `free -m` on the Proxmox host and return available GiB."""
+        out = self._ssh_run(["free", "-m"])
+        return parse_free_mem_gb(out)
+
+    def start_vm(self, vmid: int) -> None:
+        """Start a Proxmox VM via `qm start <vmid> --timeout 300`."""
+        self._ssh_run(
+            ["qm", "start", str(vmid), "--timeout", "300"],
+            timeout=max(310.0, self.timeout),
+        )
+
+    def stop_vm(self, vmid: int, timeout_s: int = 30) -> None:
+        """Stop a Proxmox VM via `qm stop <vmid>`."""
+        self._ssh_run(
+            ["qm", "stop", str(vmid), "--timeout", str(max(1, timeout_s))],
+            timeout=max(10.0, float(timeout_s) + 10.0),
+        )
+
+
+class MockProxmoxController:
+    """In-memory mock Proxmox controller for offline CLI and unit tests."""
+
+    def __init__(
+        self,
+        vms: dict[int, dict[str, Any]] | None = None,
+        free_mem_gb: float = 180.0,
+        host: str = "10.0.1.63",
+        user: str = "root",
+    ) -> None:
+        self.host = host
+        self.user = user
+        self.free_mem_gb = free_mem_gb
+        self.actions: list[tuple[str, int]] = []
+        if vms is not None:
+            self.vms: dict[int, dict[str, Any]] = {
+                vid: dict(info) for vid, info in vms.items()
+            }
+        else:
+            self.vms = {
+                250: {"vmid": 250, "name": "asm-llm-os", "status": "stopped", "mem_mb": 2048},
+                252: {"vmid": 252, "name": "asm-llm-30b-instruct", "status": "running", "mem_mb": 8192},
+                253: {"vmid": 253, "name": "asm-llm-30b-coder", "status": "stopped", "mem_mb": 8192},
+                254: {"vmid": 254, "name": "asm-llm-next-80b", "status": "stopped", "mem_mb": 8192},
+                255: {"vmid": 255, "name": "asm-llm-235b-superman", "status": "stopped", "mem_mb": 8192},
+            }
+
+    def list_vms(self) -> dict[int, dict[str, Any]]:
+        return {vid: dict(info) for vid, info in self.vms.items()}
+
+    def host_free_mem_gb(self) -> float:
+        return self.free_mem_gb
+
+    def start_vm(self, vmid: int) -> None:
+        if vmid not in self.vms:
+            raise RuntimeError(f"VM {vmid} does not exist")
+        self.vms[vmid]["status"] = "running"
+        self.actions.append(("start", vmid))
+
+    def stop_vm(self, vmid: int, timeout_s: int = 30) -> None:
+        if vmid not in self.vms:
+            raise RuntimeError(f"VM {vmid} does not exist")
+        self.vms[vmid]["status"] = "stopped"
+        self.actions.append(("stop", vmid))
 
 
 _PREFILL_RE = re.compile(
@@ -84,7 +256,13 @@ def parse_stats_lines(text: str) -> TurnStats | None:
     return stats
 
 
-def prepare_serial_line(prompt: str, max_bytes: int = 1023) -> tuple[str, bool, bool]:
+SERIAL_MAX_BYTES = 16383  # OS LINE_BUF_SIZE 16384 minus the terminating NUL
+SERIAL_SEND_CHUNK = 64
+SERIAL_ECHO_WINDOW = 256
+SERIAL_ECHO_STALL = 10.0
+
+
+def prepare_serial_line(prompt: str, max_bytes: int = SERIAL_MAX_BYTES) -> tuple[str, bool, bool]:
     """Normalize a prompt into a single UTF-8 line capped at `max_bytes`.
 
     Replaces internal CR/LF sequences with a single space, strips other ASCII
@@ -206,16 +384,49 @@ while time.monotonic() < drain_deadline:
     except BlockingIOError:
         break
 
-sock.setblocking(True)
-sock.settimeout(idle_timeout)
-sock.sendall(payload + b"\\r\\n")
-
 buf = bytearray()
 prompt = b"asm-llm> "
+out = sys.stdout.buffer
+
+# Chunked, paced send: the guest echoes every byte, so write {SERIAL_SEND_CHUNK} B at a
+# time and drain the echo (kept in `buf`/stdout, it is stripped by the caller) so the
+# 16550 FIFO and the socket buffers never overrun. If more than {SERIAL_ECHO_WINDOW} B are
+# un-echoed, wait for echo progress; no progress for {SERIAL_ECHO_STALL}s -> abort.
+CHUNK = {SERIAL_SEND_CHUNK}
+ECHO_WINDOW = {SERIAL_ECHO_WINDOW}
+ECHO_STALL = {SERIAL_ECHO_STALL!r}
+data = payload + b"\\r\\n"
+sent = 0
+echoed = 0
+sock.setblocking(True)
+sock.settimeout(idle_timeout)
+last_progress = time.monotonic()
+while sent < len(data):
+    sock.sendall(data[sent:sent + CHUNK])
+    sent += min(CHUNK, len(data) - sent)
+    while True:
+        wait = 0.0 if sent - echoed <= ECHO_WINDOW else 0.2
+        r, _, _ = select.select([sock], [], [], wait)
+        if r:
+            got = sock.recv(4096)
+            if not got:
+                raise ConnectionError("serial socket closed during send")
+            echoed += len(got)
+            buf.extend(got)
+            out.write(got)
+            out.flush()
+            last_progress = time.monotonic()
+            continue
+        if sent - echoed <= ECHO_WINDOW:
+            break
+        if time.monotonic() - last_progress > ECHO_STALL:
+            raise TimeoutError(
+                f"Serial echo stalled during send ({{sent}}/{{len(data)}} B sent, {{echoed}} B echoed)"
+            )
+
 now = time.monotonic()
 idle_deadline = now + idle_timeout
 total_deadline = now + max_total_timeout
-out = sys.stdout.buffer
 
 while True:
     now = time.monotonic()
@@ -344,6 +555,16 @@ class BareMetalSerialTransport:
 
         return TurnResult(answer=answer, raw_text=raw_text, stats=stats, elapsed_s=elapsed)
 
+    def clone_for_vm(self, vmid: int) -> "BareMetalSerialTransport":
+        """Create a transport targeting another VMID on the same Proxmox host."""
+        return BareMetalSerialTransport(
+            host=self.host,
+            user=self.user,
+            vmid=vmid,
+            timeout=self.timeout,
+            max_total_timeout=self.max_total_timeout,
+        )
+
     def vm_status(self) -> str:
         """Query `qm status <vmid>` on the Proxmox host."""
         res = subprocess.run(
@@ -368,6 +589,7 @@ class MockTransport:
         vmid: int = 250,
         chunk_delay: float = 0.0,
         status_text: str = "status: running",
+        proxmox: MockProxmoxController | None = None,
     ) -> None:
         self.host = host
         self.user = user
@@ -379,11 +601,34 @@ class MockTransport:
         self.temp: float = 0.0
         self.topp: float = 0.95
         self.seed: int = 42
+        self.system_prompt: str = ""
         self.ctx_used: int = 0
-        self.ctx_max: int = 2048
+        self.ctx_max: int = 2048 if vmid == 250 else 40960
         self.canned_responses: list[str] = []
+        self.proxmox = proxmox
+        self._peers: dict[int, MockTransport] = {vmid: self}
+
+    def clone_for_vm(self, vmid: int) -> "MockTransport":
+        """Return or create a persistent peer `MockTransport` sharing this mock cluster."""
+        if vmid in self._peers:
+            return self._peers[vmid]
+        peer = MockTransport(
+            host=self.host,
+            user=self.user,
+            vmid=vmid,
+            chunk_delay=self.chunk_delay,
+            status_text=self.status_text,
+            proxmox=self.proxmox,
+        )
+        peer._peers = self._peers
+        self._peers[vmid] = peer
+        return peer
 
     def vm_status(self) -> str:
+        if self.proxmox is not None:
+            info = self.proxmox.vms.get(self.vmid)
+            if info is not None:
+                return f"status: {info['status']}"
         return self.status_text
 
     def send_line(
@@ -412,6 +657,17 @@ class MockTransport:
             stats = None
         elif cmd == "/halt":
             body = "Powering off bare-metal VM..."
+            stats = None
+        elif cmd == "/system" or cmd.startswith("/system "):
+            arg = cmd[7:].strip()
+            if arg.lower() in {"off", "clear"}:
+                self.system_prompt = ""
+                body = "[system] cleared"
+            elif arg:
+                self.system_prompt = arg
+                body = "[system] updated"
+            else:
+                body = f"[system] {self.system_prompt or '(off)'}"
             stats = None
         elif cmd == "/temp" or cmd.startswith("/temp "):
             arg = cmd[5:].strip()

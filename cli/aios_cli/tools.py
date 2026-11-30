@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+from .transport import SERIAL_MAX_BYTES
+
+# Peer prompt budget: serial line limit minus headroom for wrappers/headers added by the CLI.
+PEER_PROMPT_BYTES = SERIAL_MAX_BYTES - 512
 
 
 @dataclass(slots=True)
@@ -65,11 +72,29 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         description="Count and show matching lines for a text/regex pattern in a file or directory.",
         mutating=False,
     ),
+    "run_pytest": ToolSpec(
+        name="run_pytest",
+        signature='run_pytest(path=".")',
+        description="Run pytest strictly inside scratch/.",
+        mutating=False,
+    ),
     "powershell": ToolSpec(
         name="powershell",
         signature="powershell(command, timeout=15)",
         description="Execute a PowerShell command in the working directory.",
         mutating=True,
+    ),
+    "ask_vm": ToolSpec(
+        name="ask_vm",
+        signature="ask_vm(target, prompt, files=None)",
+        description="Query a peer AIOS VM (coder, chat, next, superman) for a sub-task (optional files list).",
+        mutating=False,
+    ),
+    "ask_coder": ToolSpec(
+        name="ask_coder",
+        signature="ask_coder(prompt)",
+        description="Shortcut for ask_vm('coder', prompt).",
+        mutating=False,
     ),
 }
 
@@ -84,6 +109,14 @@ _ARG_ALIASES: dict[str, str] = {
     "word": "pattern",
     "needle": "pattern",
     "keyword": "pattern",
+    "vm": "target",
+    "peer": "target",
+    "question": "prompt",
+    "task": "prompt",
+    "message": "prompt",
+    "paths": "files",
+    "file_list": "files",
+    "file_paths": "files",
 }
 
 _FENCE_BLOCK_RE = re.compile(
@@ -97,13 +130,14 @@ _MAX_SEARCH_FILE_BYTES: int = 2 * 1024 * 1024
 _MAX_SEARCH_PREVIEW_LINES: int = 25
 
 
-def build_tool_primer() -> str:
+def build_tool_primer(include_coop: bool = True) -> str:
     """Return a compact single-line tool primer without copyable placeholders."""
+    coop_part = ", ask_vm(target,prompt) [coder|chat|next|superman]" if include_coop else ""
     return (
         "Local tools: read_file(path), write_file(path,content), list_dir(path), "
-        "search_text(path,pattern), powershell(command). "
-        'To call one, output <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
-        "(with the chosen name and arguments) and wait for <tool_response>."
+        f"search_text(path,pattern), run_pytest(path), powershell(command){coop_part}. "
+        'Call: <tool_call>{"name":"list_dir","arguments":{"path":"."}}</tool_call> '
+        "then wait for <tool_response>."
     )
 
 
@@ -318,11 +352,31 @@ def _coerce_optional_int(value: Any) -> int | None:
 
 
 class ToolExecutor:
-    """Execute local filesystem and PowerShell tools within a configurable `cwd`."""
+    """Execute local filesystem, PowerShell, and peer-VM tools within a configurable `cwd`."""
 
-    def __init__(self, cwd: Path | None = None, max_result_bytes: int = 760) -> None:
+    def __init__(
+        self,
+        cwd: Path | None = None,
+        max_result_bytes: int = 760,
+        peer_query_fn: Callable[[str, str], str] | None = None,
+        scratch_root: Path | None = None,
+        max_peer_prompt_bytes: int = PEER_PROMPT_BYTES,
+    ) -> None:
         self.cwd: Path = (cwd or Path.cwd()).resolve()
+        self.scratch_root: Path = (scratch_root or (self.cwd / "scratch")).resolve()
         self.max_result_bytes = max_result_bytes
+        self.peer_query_fn = peer_query_fn
+        self.max_peer_prompt_bytes = max_peer_prompt_bytes
+
+    def is_in_scratch(self, path: str | Path) -> bool:
+        """Return True iff `path` resolves strictly inside `self.scratch_root`."""
+        raw = str(path).strip() if path is not None else ""
+        if not raw:
+            return False
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = self.cwd / candidate
+        return candidate.resolve().is_relative_to(self.scratch_root)
 
     def resolve_path(self, path: str) -> Path:
         """Resolve `path` relative to `self.cwd` if not absolute."""
@@ -549,9 +603,161 @@ class ToolExecutor:
             truncated=truncated,
         )
 
+    def run_pytest(self, path: str | None = ".") -> ToolResult:
+        """Run pytest strictly inside `self.scratch_root`."""
+        raw = path.strip() if isinstance(path, str) else ""
+        if not raw or raw == ".":
+            target = self.scratch_root
+        else:
+            candidate = Path(raw)
+            target = self.resolve_path(raw)
+            if not target.is_relative_to(self.scratch_root) and not candidate.is_absolute():
+                alt = (self.scratch_root / candidate).resolve()
+                if alt.is_relative_to(self.scratch_root) and alt.exists():
+                    target = alt
+
+        if not target.is_relative_to(self.scratch_root):
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output=f"Refused: pytest path must be strictly inside {self.scratch_root}",
+            )
+
+        if not target.exists():
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output=f"Path not found: {target}",
+            )
+
+        run_cwd = target if target.is_dir() else target.parent
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{run_cwd}{os.pathsep}{existing_pp}" if existing_pp else str(run_cwd)
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "--tb=short", str(target)],
+                cwd=str(run_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output="pytest timed out after 15s",
+            )
+
+        parts = [part for part in (proc.stdout.strip(), proc.stderr.strip()) if part]
+        combined = "\n".join(parts) if parts else f"exit_code={proc.returncode}"
+        out, truncated = truncate_utf8(combined, self.max_result_bytes)
+        return ToolResult(
+            name="run_pytest",
+            ok=proc.returncode == 0,
+            output=out,
+            truncated=truncated,
+        )
+
+    def _resolve_peer_file(self, raw_path: str) -> tuple[Path | None, str | None]:
+        """Resolve a file path strictly inside `cwd` or `scratch_root` for peer delegation."""
+        spec = raw_path.strip()
+        if not spec:
+            return None, "Empty file path"
+        candidate = Path(spec)
+        resolved = self.resolve_path(spec)
+        in_allowed = resolved.is_relative_to(self.cwd) or resolved.is_relative_to(self.scratch_root)
+        if (not in_allowed or not resolved.is_file()) and not candidate.is_absolute():
+            alt = (self.scratch_root / candidate).resolve()
+            if alt.is_relative_to(self.scratch_root) and alt.is_file():
+                resolved = alt
+                in_allowed = True
+        if not in_allowed:
+            return None, f"Refused: file path '{spec}' is outside workspace and scratch/"
+        if not resolved.is_file():
+            return None, f"File not found: {spec}"
+        return resolved, None
+
+    def ask_vm(
+        self,
+        target: str,
+        prompt: str,
+        files: list[str] | tuple[str, ...] | str | None = None,
+    ) -> ToolResult:
+        """Ask a peer AIOS VM (`target`) a sub-question via `peer_query_fn`."""
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("Missing required 'target' argument")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Missing required 'prompt' argument")
+        if self.peer_query_fn is None:
+            return ToolResult(
+                name="ask_vm",
+                ok=False,
+                output="Peer VM cooperation is disabled or unavailable",
+            )
+
+        file_specs: list[str] = []
+        if isinstance(files, str):
+            file_specs = [part.strip() for part in files.split(",") if part.strip()]
+        elif isinstance(files, (list, tuple)):
+            file_specs = [str(part).strip() for part in files if str(part).strip()]
+        elif files is not None:
+            return ToolResult(
+                name="ask_vm",
+                ok=False,
+                output="Invalid 'files' argument: expected list of paths or string",
+            )
+
+        file_blocks: list[str] = []
+        for spec in file_specs:
+            resolved, err = self._resolve_peer_file(spec)
+            if err is not None or resolved is None:
+                return ToolResult(name="ask_vm", ok=False, output=err or f"Invalid file: {spec}")
+            if resolved.is_relative_to(self.cwd):
+                display_path = resolved.relative_to(self.cwd).as_posix()
+            elif resolved.is_relative_to(self.scratch_root):
+                display_path = f"scratch/{resolved.relative_to(self.scratch_root).as_posix()}"
+            else:
+                display_path = resolved.name
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+            file_blocks.append(f"[file: {display_path}]\n{content}\n[/file]")
+
+        clean_prompt = prompt.strip()
+        if file_blocks:
+            files_text = "\n".join(file_blocks)
+            prompt_suffix = f"\n\n{clean_prompt}"
+            prompt_bytes = len(prompt_suffix.encode("utf-8"))
+            files_budget = max(0, self.max_peer_prompt_bytes - prompt_bytes)
+            if files_budget > 0:
+                capped_files, _ = truncate_utf8(files_text, files_budget)
+                combined_prompt = f"{capped_files}{prompt_suffix}"
+            else:
+                combined_prompt, _ = truncate_utf8(clean_prompt, self.max_peer_prompt_bytes)
+        else:
+            combined_prompt = clean_prompt
+
+        reply = self.peer_query_fn(target.strip(), combined_prompt)
+        out, truncated = truncate_utf8(str(reply), self.max_result_bytes)
+        return ToolResult(name="ask_vm", ok=True, output=out, truncated=truncated)
+
+    def ask_coder(self, prompt: str) -> ToolResult:
+        """Shortcut for `ask_vm('coder', prompt)`."""
+        res = self.ask_vm(target="coder", prompt=prompt)
+        return ToolResult(
+            name="ask_coder",
+            ok=res.ok,
+            output=res.output,
+            truncated=res.truncated,
+        )
+
     def execute(self, call: ToolCall) -> ToolResult:
         """Dispatch a `ToolCall`, catching all exceptions into a `ToolResult`."""
-        args = call.arguments
+        args = _normalize_arguments(call.arguments)
         try:
             if call.name == "read_file":
                 return self.read_file(
@@ -572,11 +778,21 @@ class ToolExecutor:
                     path=args.get("path", "."),
                     pattern=args.get("pattern", ""),
                 )
+            if call.name == "run_pytest":
+                return self.run_pytest(path=args.get("path", "."))
             if call.name == "powershell":
                 return self.powershell(
                     command=args.get("command", ""),
                     timeout=args.get("timeout", 15),
                 )
+            if call.name == "ask_vm":
+                return self.ask_vm(
+                    target=args.get("target", ""),
+                    prompt=args.get("prompt", ""),
+                    files=args.get("files"),
+                )
+            if call.name == "ask_coder":
+                return self.ask_coder(prompt=args.get("prompt", ""))
             return ToolResult(
                 name=call.name,
                 ok=False,

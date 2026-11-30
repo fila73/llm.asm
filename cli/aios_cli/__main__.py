@@ -7,7 +7,13 @@ import sys
 from pathlib import Path
 
 from .app import AiosReplApp, configure_utf8_console
-from .transport import BareMetalSerialTransport, MockTransport
+from .transport import (
+    BareMetalSerialTransport,
+    MockProxmoxController,
+    MockTransport,
+    ProxmoxController,
+)
+from .vm_registry import SYSTEM_PROMPT_AUTO
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,6 +25,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--user", default="root", help="SSH username (default: root)")
     parser.add_argument("--vmid", type=int, default=250, help="Proxmox VM ID (default: 250)")
     parser.add_argument("--once", default=None, help="Send a single prompt and exit")
+    parser.add_argument(
+        "--trio",
+        default=None,
+        metavar="TASK",
+        help="Run the deterministic /trio pipeline (254 spec, 253 code, pytest, 254 review) and exit",
+    )
     parser.add_argument("--raw", action="store_true", help="Disable Markdown rendering and show raw output")
     parser.add_argument(
         "--no-auto-render",
@@ -74,6 +86,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         help="Maximum workflow attempts per prompt (default: 3)",
     )
+    parser.add_argument(
+        "--system",
+        default=None,
+        help="Initial system prompt synced to the active VM (default: role-tailored per VM)",
+    )
+    parser.add_argument(
+        "--no-system",
+        action="store_true",
+        help="Disable system prompt (/system off)",
+    )
+    parser.add_argument(
+        "--no-coop",
+        action="store_true",
+        help="Disable inter-VM cooperation (ask_vm / ask_coder)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["trio", "superman"],
+        default=None,
+        help="Switch Proxmox VM group mode on startup (trio or superman)",
+    )
     return parser
 
 
@@ -93,8 +126,13 @@ def main(argv: list[str] | None = None) -> int:
         install_obel_mono()
         return 0
 
+    proxmox = (
+        MockProxmoxController(host=args.host, user=args.user)
+        if args.mock
+        else ProxmoxController(host=args.host, user=args.user)
+    )
     transport = (
-        MockTransport(host=args.host, user=args.user, vmid=args.vmid)
+        MockTransport(host=args.host, user=args.user, vmid=args.vmid, proxmox=proxmox)
         if args.mock
         else BareMetalSerialTransport(
             host=args.host,
@@ -103,6 +141,12 @@ def main(argv: list[str] | None = None) -> int:
             timeout=max(5.0, args.timeout),
         )
     )
+    if args.no_system:
+        system_prompt = ""
+    elif args.system is not None:
+        system_prompt = args.system
+    else:
+        system_prompt = SYSTEM_PROMPT_AUTO
     app = AiosReplApp(
         transport=transport,
         raw_mode=args.raw,
@@ -116,8 +160,21 @@ def main(argv: list[str] | None = None) -> int:
         init_temp=args.temp,
         init_topp=args.topp,
         init_seed=args.seed,
+        system_prompt=system_prompt,
+        coop_enabled=not args.no_coop,
+        proxmox=proxmox,
     )
 
+    if args.mode:
+        try:
+            if not app.switch_mode(args.mode):
+                return 1
+        except Exception as exc:
+            app.console.print(f"[red]Chyba přepnutí režimu '{args.mode}': {exc}[/red]")
+            return 1
+
+    if args.trio is not None:
+        return app.run_trio_once(args.trio)
     if args.once is not None:
         return app.run_once(args.once)
     return app.run_repl()
