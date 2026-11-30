@@ -11,9 +11,18 @@
   - `.asmbin` v4 s Gated DeltaNet (`36L`), Gated Full Attention (`12L`, `partial_rotary_factor=0.25`, `head_dim=256`), `512`-expertním MoE + `shared_expert` a `model_reset_state()` na `/clear`.
   - Nativní `/system` prompt v bare-metal OS (`TOK_SYSTEM = 8948`) a v `aios-cli` (`DEFAULT_SYSTEM_PROMPT`, `--system` / `--no-system` / `/system`), `/vm`, `@<alias>`, `ask_vm` / `ask_coder`, `/delegate`, `/review` a `/mode [status|trio|superman]`.
 - [ ] **Spuštění nasazení `VM 255` (`Qwen/Qwen3-235B-A22B-Instruct-2507`, režim Superman):**
-  - Připravený host skript [scripts/deploy_superman_235b.sh](scripts/deploy_superman_235b.sh) a přepínač `/mode superman` v `aios-cli` už jsou v repozitáři; zbývá skript spustit na `10.0.1.63` (na thin poolu `jedna`), aby se vyexportoval `.asmbin` v3 a vytvořila `VM 255`.
-- [ ] **Batched `GEMM` prefill (volitelné):**
+  - Připravený host skript [scripts/deploy_superman_235b.sh](scripts/deploy_superman_235b.sh) (opravený v `fa41640`/`2c4543e`, ověřen jen `bash -n` + unit testem, zatím nespuštěn) a přepínač `/mode superman` v `aios-cli` už jsou v repozitáři; zbývá skript spustit na `10.0.1.63` (na thin poolu `jedna`), aby se vyexportoval `.asmbin` v3 a vytvořila `VM 255`.
+- [ ] **Batched `GEMM` prefill (volitelné, Wave 3 — nezahájeno):**
   - Zrychlení zpracování dlouhých promptů (prefill) sdílením načtených vah přes více tokenů najednou místo sekvenčního `GEMV` po jednom tokenu.
+  - Vstup pro rozhodnutí: naměřený prefill `5.55 tok/s` na VM `252` (`1950` tokenů, 8+ KiB canary) a `15 min 40 s` pro jeden `/trio` běh.
+- [ ] **Robustnější verdikt review v `/trio`:**
+  - `254` v živém testu začal review `VERDICT: CRITICAL`, ale jeho vlastní úvaha pak kód shledala správným (falešně pozitivní verdikt = zbytečný opravný průchod `253`). Požádat o verdikt AŽ PO úvaze, případně verdikt znovu ověřit druhým dotazem.
+- [ ] **Více testovacích funkcí od codera v `/trio`:**
+  - Coder (`253`) vytvořil jedinou testovací funkci; v role promptu / zadání povzbudit více testovacích funkcí (okrajové případy ze `spec.md`).
+- [ ] **Zvětšit bufer `/system` v OS nad `1024 B`:**
+  - Bufer systémového promptu v bare-metal OS zůstal `1024 B` (`/system` omezen na `1023 B`) i po zvětšení řádkového bufferu na `16384 B`.
+- [ ] **Ověřit ladění relay na úrovni hardwaru 16550:**
+  - Chunkovaný relay (`64 B`, okno `256 B` bez echa, `10 s` timeout) je ověřen jen unit testy (`80 passed`) a živými testy výše (canary `9490 B`, `--trio`); ladění na úrovni 16550 FIFO není ověřeno nad rámec těchto testů.
 - [ ] **Boot a načítání z `VirtIO-blk` disku místo NVDIMM/ISO (volitelné):**
   - Alternativní cesta pro modely nebo hosty bez NVDIMM mapování.
 - [ ] **Replikace vah po NUMA uzlech / pinning vláken na lokální socket (volitelné):**

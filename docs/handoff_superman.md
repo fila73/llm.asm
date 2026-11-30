@@ -5,6 +5,11 @@
 
 ---
 
+> **Update 2026-11-30:** the script bugs listed in item 3 of section 2 ("`deploy_superman_235b.sh` bugs to fix first": `--out`, `.tmp` + `--tmp-dir`, `virtio-scsi-pci` CD-ROM + `--boot order=scsi0` + `--balloon 0`, `CT 251` fallback) are fixed in `fa41640` / `2c4543e` (verified only by `bash -n` + unit test; the script has NOT been executed, VM 255 is not provisioned). **Still open / inconsistent with this handoff:**
+> - The script now uses `--memory 12288` (`6144` MiB per NUMA node, QEMU `-m 12288`) with `MAX_SEQ_LEN=40960`, following `handoff_trio_v2.md` 1.3 (`7.34 GiB` KV cache vs `9 GiB` contiguous above 4G). Section 2 item 2 below recommended `16384` MiB for `ctx=40960`, or `12288` MiB only with `ctx=32768`. The `12288` MiB + `ctx=40960` combination is not live-verified; confirm it (or switch to `16384` MiB) when creating VM 255.
+> - `LV_SIZE` is **unchanged**: the script still defaults to `140G` (`LV_SIZE="${LV_SIZE:-140G}"`), while item 1 below recommends `160G` and `mkfs.ext4 -F -m 1` (the script still runs plain `mkfs.ext4 -F`). Override with `LV_SIZE=160G` or edit the script before running.
+> - Items 4-6 (HTTP retry/backoff in `export_moe_q4.py`, `VmProfile.default_timeout`, 64-bit offset audit) were not touched.
+
 ## 1. Verified Target Model Specs (`Qwen/Qwen3-235B-A22B-Instruct-2507`)
 
 Verified directly from HuggingFace `config.json`, `model.safetensors.index.json`, and `tokenizer_config.json`:
@@ -67,11 +72,3 @@ Verified directly from HuggingFace `config.json`, `model.safetensors.index.json`
 4. **Cleanup & documentation:**
    - Remove `/mnt/aios-superman/.tmp` and destroy `CT 251 --purge`.
    - Update `implementation_plan.md`, `jobs_done.md`, `README_CZ.md`, `README.md`, `nice_to_have.md`, run `pytest cli/tests`, commit (do NOT touch untracked `haiku.txt` / `pokus.txt`).
-
----
-
-## 4. Starter Prompt for Next Fresh Conversation
-
-Copy-paste this into a new chat (best started before sleep / overnight):
-
-> Přečti `docs/handoff_superman.md` a `/goal` nasaď a živě ověř režim **Superman (`VM 255` — `Qwen/Qwen3-235B-A22B-Instruct-2507`)** podle tohoto handoffu. Nejdřív oprav zjištěné body (`export_moe_q4.py` retry, 64bit audit `llm.asm`, timeouty v `aios-cli` pro VM `255`, `scripts/deploy_superman_235b.sh` + `160G` LV a `16 GiB` RAM), pak pusť noční export `118` shardů přes dočasný `CT 251`, vytvoř VM `255`, živě otestuj přepínání `/mode superman` ↔ `/mode trio` (včetně návratu na běžící Trio `252/253/254`), ukliď `CT 251` i `.tmp` a aktualizuj všechny `.md` soubory. Drž se tenkého koordinátora, subagentů, malých git commitů a nedotýkej se VM `105` a `106`.
