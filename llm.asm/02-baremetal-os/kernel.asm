@@ -719,10 +719,92 @@ run_inference:
     cmp     byte [rel g_sys_prompt_buf], 0
     jne     .build_prompt
 .ctx_room_ok:
+    ; Prompt limit L = max_seq - min(64, max_seq/2): leave room to generate.
+    ; Invariant here: r12 > L implies g_chat_pos == 0 (the room check above
+    ; resets the chat whenever pos + n_prompt + 64 would not fit).
     mov     rax, [rbp + CTX_MAX_SEQ]
+    mov     rcx, rax
+    shr     rcx, 1
+    cmp     rcx, 64
+    jbe     .rsv_ok
+    mov     ecx, 64
+.rsv_ok:
+    sub     rax, rcx                    ; rax = L
     cmp     r12, rax
     jbe     .prompt_len_ok
+    mov     r13, rax                    ; r13 = L (r13..r15 are free until prefill)
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_prompt_trunc]
+    call    write_cstr
+    cmp     dword [rel opt_raw], 0
+    jne     .trunc_keep_head            ; raw mode: no template, keep first L tokens
+    ; S = chat-template suffix length: 5, plus 4 for the empty think block
+    mov     r14d, 5
+    cmp     dword [rel opt_think], 0
+    jne     .trunc_have_s
+    add     r14d, 4
+.trunc_have_s:
+    ; Find the user-turn prefix <|im_start|> user, scanning back from r12-S-3
+    mov     r15, [rbp + CTX_BUF_PROMPT]
+    lea     rcx, [r14 + 3]
+    cmp     r12, rcx
+    jb      .trunc_rebuild
+    mov     rdx, r12
+    sub     rdx, rcx
+.trunc_find_user:
+    cmp     dword [r15 + rdx*4], TOK_IM_START
+    jne     .trunc_find_next
+    cmp     dword [r15 + rdx*4 + 4], TOK_USER
+    je      .trunc_found_user
+.trunc_find_next:
+    test    rdx, rdx
+    jz      .trunc_rebuild
+    dec     rdx
+    jmp     .trunc_find_user
+.trunc_found_user:
+    ; Need user_text_start (rdx + 3) + S <= L, else the system prompt is too long
+    lea     rcx, [rdx + r14 + 3]
+    cmp     rcx, r13
+    ja      .trunc_rebuild
+    ; Move the suffix tokens [r12 - S, r12) down to [L - S, L)  (dst < src)
+    mov     rdi, r13
+    sub     rdi, r14
+    mov     rsi, r12
+    sub     rsi, r14
+.trunc_mv:
+    mov     eax, [r15 + rsi*4]
+    mov     [r15 + rdi*4], eax
+    inc     rsi
+    inc     rdi
+    cmp     rsi, r12
+    jb      .trunc_mv
+.trunc_keep_head:
+    mov     r12, r13
+    jmp     .prompt_len_ok
+.trunc_rebuild:
+    ; System prompt alone does not fit: re-encode with max_toks = L. The
+    ; tokenizer then caps the system/user text and always keeps the tags.
+    ; g_chat_pos == 0 here, so the system prompt (if any) belongs in this turn.
+    ; L < r12 <= MAX_PROMPT_TOKENS, so L never exceeds the prompt buffer.
+    mov     rdi, rbx
+    mov     rsi, [rbp + CTX_BUF_PROMPT]
+    mov     rdx, r13
+    xor     ecx, ecx                    ; raw mode handled above
+    mov     r8d, [rel opt_think]
+    xor     r9d, r9d
+    cmp     byte [rel g_sys_prompt_buf], 0
+    je      .trunc_rb_call
+    lea     r9, [rel g_sys_prompt_buf]
+.trunc_rb_call:
+    call    tok_build_chat_prompt_sys
     mov     r12, rax
+    test    r12, r12
+    jz      .done
+    cmp     r12, r13
+    jbe     .prompt_len_ok
+    mov     r12, r13
 .prompt_len_ok:
 
     ; Optional PROMPT_TOKENS output for automated exact verification
@@ -1724,6 +1806,7 @@ msg_sys_none:   db "(none)", 0
 msg_sys_set:    db "[chat] system prompt set (ctx=0/", 0
 msg_sys_cleared: db "[chat] system prompt cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_prompt_trunc: db "[WARN] prompt longer than context window; input truncated to fit", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_mode_temp:  db "[mode] temp=", 0
