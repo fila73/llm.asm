@@ -19,7 +19,7 @@ VM_NAME="${VM_NAME:-asm-llm-235b-superman}"
 ISO_STORAGE="${ISO_STORAGE:-local:iso/asm-llm-30b-os.iso}"
 
 EXPORT_CT="${EXPORT_CT:-251}"
-CT_TEMPLATE="${CT_TEMPLATE:-local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst}"
+CT_TEMPLATE="${CT_TEMPLATE:-local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst}"
 CT_STORAGE="${CT_STORAGE:-local-lvm}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
