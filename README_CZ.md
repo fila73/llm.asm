@@ -30,7 +30,7 @@ Tento repozitář obsahuje port projektu [`alesha-pro/llm.asm`](https://github.c
   - Tenké 30B ISO: `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `MODEL_BIN=none`, `ctx=40960 max_tokens=2048 think=1`)
   - Tenké Next-80B ISO: `/var/lib/vz/template/iso/asm-llm-next-80b-os.iso` (`20 MiB`, `MODEL_BIN=none`, `ctx=40960 max_tokens=2048 think=1`)
 - **Audit disassembleru (`objdump -d`):** `0` FMA nebo AVX2-only instrukcí (`AVX1=1`).
-- **Matematické unit testy (`scripts/test_math.py`):** VŠE PROŠLO (`fast_expf_avx2` `1.384e-07`, `fast_sincosf` `2.940e-08`/`2.928e-08`, `init_rope_freqs` `4.366e-14`, `rmsnorm_avx2` `2.056e-07`, `silu_mul_avx2` `6.774e-08`, `matmul_q8_0` v1 & v2 `4.768e-07`, `dequant_row_q4_0 = 0.000e+00`, `matmul_q4_0 = 0.000e+00`, `dot_f32_f16 = 3.037e-06`, `saxpy_f32_f16 = 0.000e+00`, `matmul_f32_range = 1.907e-06`).
+- **Matematické unit testy (`llm.asm/scripts/test_math.py`):** VŠE PROŠLO (`fast_expf_avx2` `1.384e-07`, `fast_sincosf` `2.940e-08`/`2.928e-08`, `init_rope_freqs` `4.366e-14`, `rmsnorm_avx2` `2.056e-07`, `silu_mul_avx2` `6.774e-08`, `matmul_q8_0` v1 & v2 `4.768e-07`, `dequant_row_q4_0 = 0.000e+00`, `matmul_q4_0 = 0.000e+00`, `dot_f32_f16 = 3.037e-06`, `saxpy_f32_f16 = 0.000e+00`, `matmul_f32_range = 1.907e-06`).
 - **Syntetická parita (`verify_moe_ref.py` & `verify_qwen3_next_ref.py`):**
   - `verify_moe_ref.py`: VŠE PROŠLO (`1T vs 8T max_abs_diff = 0.0`, `cos = 0.9999795`, `8/8` greedy).
   - `verify_qwen3_next_ref.py`: `cos = 0.9999821` (`FAST_Q8=1`) / `1.0000000` (`FAST_Q8=0`), `1T vs 12T max_abs_diff = 0.0`, `8/8` greedy, multi-turn + `/clear` reset stavu prošel; `export_qwen3_next_q4.py` syntetická 2-shard parita `cos = 0.9999771`, `8/8` greedy.

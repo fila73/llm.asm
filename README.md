@@ -30,7 +30,7 @@ This workspace hosts the **AVX1 + SSE4.1/SSSE3 + F16C** port of [`alesha-pro/llm
   - Thin 30B ISO: `/var/lib/vz/template/iso/asm-llm-30b-os.iso` (`20 MiB`, `MODEL_BIN=none`, `ctx=40960 max_tokens=2048 think=1`)
   - Thin Next-80B ISO: `/var/lib/vz/template/iso/asm-llm-next-80b-os.iso` (`20 MiB`, `MODEL_BIN=none`, `ctx=40960 max_tokens=2048 think=1`)
 - **Disassembly ISA audit (`objdump -d`):** `0` FMA or AVX2-only instructions (`AVX1=1`).
-- **Math/SIMD unit tests (`scripts/test_math.py`):** ALL PASSED (`fast_expf_avx2` `1.384e-07`, `fast_sincosf` `2.940e-08`/`2.928e-08`, `init_rope_freqs` `4.366e-14`, `rmsnorm_avx2` `2.056e-07`, `silu_mul_avx2` `6.774e-08`, `matmul_q8_0` v1 & v2 `4.768e-07`, `dequant_row_q4_0 = 0.000e+00`, `matmul_q4_0 = 0.000e+00`, `dot_f32_f16 = 3.037e-06`, `saxpy_f32_f16 = 0.000e+00`, `matmul_f32_range = 1.907e-06`).
+- **Math/SIMD unit tests (`llm.asm/scripts/test_math.py`):** ALL PASSED (`fast_expf_avx2` `1.384e-07`, `fast_sincosf` `2.940e-08`/`2.928e-08`, `init_rope_freqs` `4.366e-14`, `rmsnorm_avx2` `2.056e-07`, `silu_mul_avx2` `6.774e-08`, `matmul_q8_0` v1 & v2 `4.768e-07`, `dequant_row_q4_0 = 0.000e+00`, `matmul_q4_0 = 0.000e+00`, `dot_f32_f16 = 3.037e-06`, `saxpy_f32_f16 = 0.000e+00`, `matmul_f32_range = 1.907e-06`).
 - **Synthetic parity (`verify_moe_ref.py` & `verify_qwen3_next_ref.py`):**
   - `verify_moe_ref.py`: ALL PASSED (`1T vs 8T max_abs_diff = 0.0`, `cos = 0.9999795`, `8/8` greedy).
   - `verify_qwen3_next_ref.py`: `cos = 0.9999821` (`FAST_Q8=1`) / `1.0000000` (`FAST_Q8=0`), `1T vs 12T max_abs_diff = 0.0`, `8/8` greedy, multi-turn + `/clear` state reset passed; `export_qwen3_next_q4.py` synthetic 2-shard parity `cos = 0.9999771`, `8/8` greedy.

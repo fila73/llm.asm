@@ -34,7 +34,7 @@
 - **Root `.md` files:** `implementation_plan.md`, `jobs_done.md`, `README_CZ.md`, `README.md`, `nice_to_have.md` exist (`PLUGIN_DEV.md` does not exist).
 
 ### 1.3 Verified Pitfalls (Already Researched — Do Not Re-Discover)
-- **`MAX_PROMPT_TOKENS` vs `LINE_BUF_SIZE`:** `llm.asm/shared/tokenizer.asm:36-38` (`tok_encode_bpe`) maps 1 raw UTF-8 byte -> 1 base `uint32` token ID in-place before BPE merges, clamping raw byte length to `MAX_PROMPT_TOKENS` (`shared/constants.inc:130`, now `20480`; was `8192`). Raising `LINE_BUF_SIZE` to `16384` **required** raising `MAX_PROMPT_TOKENS` to `20480` (or `>= 16448`), otherwise prompts > ~8180 B are silently truncated (done in `4c3d90f`; verified live with a `9490 B` canary).
+- **`MAX_PROMPT_TOKENS` vs `LINE_BUF_SIZE`:** `llm.asm/shared/tokenizer.asm:36-38` (`tok_encode_bpe`) maps 1 raw UTF-8 byte -> 1 base `uint32` token ID in-place before BPE merges, clamping raw byte length to `MAX_PROMPT_TOKENS` (`llm.asm/shared/constants.inc:130`, now `20480`; was `8192`). Raising `LINE_BUF_SIZE` to `16384` **required** raising `MAX_PROMPT_TOKENS` to `20480` (or `>= 16448`), otherwise prompts > ~8180 B are silently truncated (done in `4c3d90f`; verified live with a `9490 B` canary).
 - **UART per-byte VGA cursor VMEXITs:** `llm.asm/02-baremetal-os/drivers.asm:494-579` (`console_readline`) called `console_putc` -> `vga_update_cursor` (4 CRTC `out` VMEXITs) on every received byte (~65k VMEXITs for 16 KiB). Deferring `vga_update_cursor` until RX FIFO is empty (before `bsp_idle_wait`) and on `\r`/`\n`/BS avoids slowdown while preserving serial echo (implemented in `4c3d90f`, dirty flag `rl_cursor_dirty`).
 - **OS `.bss` & memory map:** Raising `LINE_BUF_SIZE` (`1024 -> 16384`) and `MAX_PROMPT_TOKENS` (`8192 -> 20480`) adds `< 70 KiB` total; no stack, Multiboot, or page-table limit is hit (`runtime.asm` computes `min_floor` dynamically from `_kernel_end`).
 - **`transport.py` & `app.py` test invariants:**
@@ -68,7 +68,7 @@
 - Steps: `254` writes `spec.md` -> `253` writes `solution.py` + `test_solution.py` (bounded scratch tool loop, fallback extraction from code blocks) -> local `pytest` (`0` tokens, max `2` fix iterations) -> `254` review `review.md` with `VERDICT: CRITICAL|OK` (max `1` fix pass) -> Czech summary with clickable links. Artifacts in `scratch/YYYYMMDD_HHMMSS_<slug>/`.
 
 ### 2.2 Wave 2.1 — 16 KiB Serial Input in the OS — DONE (`4c3d90f`)
-- `LINE_BUF_SIZE` `1024 -> 16384` (`os_constants.inc:92`), `MAX_PROMPT_TOKENS` `8192 -> 20480` (`shared/constants.inc:130`), `console_readline` defers `vga_update_cursor` until the RX FIFO is empty (`rl_cursor_dirty`).
+- `LINE_BUF_SIZE` `1024 -> 16384` (`llm.asm/02-baremetal-os/os_constants.inc:92`), `MAX_PROMPT_TOKENS` `8192 -> 20480` (`llm.asm/shared/constants.inc:130`), `console_readline` defers `vga_update_cursor` until the RX FIFO is empty (`rl_cursor_dirty`).
 - Built in temporary `CT 251` (`make AVX1=1 FAST_Q8=1`): ISA audit `0` AVX2 / `0` FMA in `asm-llm-os.elf` and `asm-llm`; `test_math.py`, `verify_moe_ref.py`, `verify_qwen3_next_ref.py` passed. One thin ISO (`20301824 B`, sha256 `f13ff70a…7f1bc2`) deployed as both `asm-llm-30b-os.iso` and `asm-llm-next-80b-os.iso`; old ISOs in `/mnt/aios-models/iso-backup-pre16k/` on the host; `CT 251` destroyed with `--purge` (`pct list` clean).
 - Still open: the OS system-prompt buffer is `1024 B` (`/system` limited to `1023 B`).
 
@@ -90,4 +90,4 @@
 ---
 
 ## 4. Optional Wave 3 (Do Not Implement Yet)
-- Batched `GEMM` prefill (`B=8..16`) in `shared/matmul.asm` + `shared/transformer.asm` — only after measuring real `/trio` prefill times in Wave 1+2. Measured input: prefill `5.55 tok/s` on VM `252` (`1950` tokens in the 8+ KiB canary) and `15 min 40 s` wall clock for one `/trio` run; decide whether this latency justifies Wave 3. Not started.
+- Batched `GEMM` prefill (`B=8..16`) in `llm.asm/shared/matmul.asm` + `llm.asm/shared/transformer.asm` — only after measuring real `/trio` prefill times in Wave 1+2. Measured input: prefill `5.55 tok/s` on VM `252` (`1950` tokens in the 8+ KiB canary) and `15 min 40 s` wall clock for one `/trio` run; decide whether this latency justifies Wave 3. Not started.
