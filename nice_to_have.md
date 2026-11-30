@@ -17,10 +17,13 @@
   - Vstup pro rozhodnutí: naměřený prefill `5.55 tok/s` na VM `252` (`1950` tokenů, 8+ KiB canary) a `15 min 40 s` pro jeden `/trio` běh.
 - [ ] **Robustnější verdikt review v `/trio`:**
   - `254` v živém testu začal review `VERDICT: CRITICAL`, ale jeho vlastní úvaha pak kód shledala správným (falešně pozitivní verdikt = zbytečný opravný průchod `253`). Požádat o verdikt AŽ PO úvaze, případně verdikt znovu ověřit druhým dotazem.
+  - Částečně hotovo (`a22253c`, `acd603d`): prompt žádá verdikt na POSLEDNÍM řádku po úvaze a `parse_review_verdict` (`cli/aios_cli/trio.py`) bere poslední jednoznačný řádek `VERDICT:`/`VERDIKT:`; výsledek je `critical` / `ok` / `unknown`. Na živých VM po této změně netestováno.
+  - Zbývá: řádek s oběma slovy (např. `VERDICT: OK, no critical issues`) se bere jako ozvěna šablony a vyjde `unknown` — přísnější, než bylo zamýšleno; ověření verdiktu druhým dotazem není implementováno.
 - [ ] **Více testovacích funkcí od codera v `/trio`:**
   - Coder (`253`) vytvořil jedinou testovací funkci; v role promptu / zadání povzbudit více testovacích funkcí (okrajové případy ze `spec.md`).
-- [ ] **Zvětšit bufer `/system` v OS nad `1024 B`:**
+- [x] **Zvětšit bufer `/system` v OS nad `1024 B` (Hotovo v kódu `af500b1`, ISO zatím nenasazeno):**
   - Bufer systémového promptu v bare-metal OS zůstal `1024 B` (`/system` omezen na `1023 B`) i po zvětšení řádkového bufferu na `16384 B`.
+  - `SYS_PROMPT_BUF_SIZE = 16384` (`llm.asm/02-baremetal-os/os_constants.inc`), při ořezu varování. Ověřeno v QEMU (`/system` s `3000 B`, syntetický model, `raw=1`). VM `252`/`253`/`254` běží na starém ISO a dál tiše ořezávají na `1023 B`, dokud se ISO nepřestaví a nenasadí.
 - [ ] **Ověřit ladění relay na úrovni hardwaru 16550:**
   - Chunkovaný relay (`64 B`, okno `256 B` bez echa, `10 s` timeout) je ověřen jen unit testy (`80 passed`) a živými testy výše (canary `9490 B`, `--trio`); ladění na úrovni 16550 FIFO není ověřeno nad rámec těchto testů.
 - [ ] **Boot a načítání z `VirtIO-blk` disku místo NVDIMM/ISO (volitelné):**

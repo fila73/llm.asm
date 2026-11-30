@@ -70,7 +70,7 @@
 ### 2.2 Wave 2.1 — 16 KiB Serial Input in the OS — DONE (`4c3d90f`)
 - `LINE_BUF_SIZE` `1024 -> 16384` (`llm.asm/02-baremetal-os/os_constants.inc:92`), `MAX_PROMPT_TOKENS` `8192 -> 20480` (`llm.asm/shared/constants.inc:130`), `console_readline` defers `vga_update_cursor` until the RX FIFO is empty (`rl_cursor_dirty`).
 - Built in temporary `CT 251` (`make AVX1=1 FAST_Q8=1`): ISA audit `0` AVX2 / `0` FMA in `asm-llm-os.elf` and `asm-llm`; `test_math.py`, `verify_moe_ref.py`, `verify_qwen3_next_ref.py` passed. One thin ISO (`20301824 B`, sha256 `f13ff70a…7f1bc2`) deployed as both `asm-llm-30b-os.iso` and `asm-llm-next-80b-os.iso`; old ISOs in `/mnt/aios-models/iso-backup-pre16k/` on the host; `CT 251` destroyed with `--purge` (`pct list` clean).
-- Still open: the OS system-prompt buffer is `1024 B` (`/system` limited to `1023 B`).
+- The OS system-prompt buffer was `1024 B` (`/system` limited to `1023 B`); fixed in the source in `af500b1` (`SYS_PROMPT_BUF_SIZE = 16384`), but the ISO deployed on VMs `252`/`253`/`254` predates it, so they still cut at `1023 B` until the ISO is rebuilt and redeployed.
 
 ### 2.3 Wave 2.2 — Chunked Paced Relay, 16 KiB CLI Budgets, Restart & Live Verification — DONE (`61c1ecd`)
 - `SERIAL_MAX_BYTES = 16383` (`transport.py`); relay sends `64 B` chunks with `select` echo draining, `256 B` un-echoed window, `10 s` echo-stall timeout -> error; `PEER_PROMPT_BYTES = SERIAL_MAX_BYTES - 512` (`tools.py`), `TRIO_PROMPT_BYTES = SERIAL_MAX_BYTES - 1024` (`trio.py`); toolbar shows `B/16383`. `pytest cli/tests` -> `80 passed`.
