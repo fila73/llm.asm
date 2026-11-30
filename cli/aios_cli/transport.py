@@ -429,6 +429,9 @@ idle_deadline = now + idle_timeout
 total_deadline = now + max_total_timeout
 
 while True:
+    # The prompt may already have arrived while draining echo during the send loop.
+    if buf.endswith(prompt) or b"\\n" + prompt in buf[-64:]:
+        break
     now = time.monotonic()
     remaining_idle = idle_deadline - now
     remaining_total = total_deadline - now
@@ -538,9 +541,12 @@ class BareMetalSerialTransport:
 
             stderr_bytes = proc.stderr.read()
             returncode = proc.wait(timeout=10)
-        except Exception:
+        except BaseException:
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
             raise
 
         elapsed = time.monotonic() - start
