@@ -509,13 +509,23 @@ kernel_main:
     mov     al, [rbx + rcx]
     test    al, al
     jz      .sys_cpy_done
-    cmp     ecx, 1023
-    jae     .sys_cpy_done
+    cmp     ecx, SYS_PROMPT_BUF_SIZE - 1
+    jae     .sys_cpy_trunc
     mov     [rdi + rcx], al
     inc     ecx
     jmp     .sys_cpy_lp
+.sys_cpy_trunc:
+    ; Unreachable with LINE_BUF_SIZE == SYS_PROMPT_BUF_SIZE, but never truncate silently
+    mov     byte [rdi + rcx], 0
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_trunc]
+    call    write_cstr
+    jmp     .sys_cpy_set
 .sys_cpy_done:
     mov     byte [rdi + rcx], 0
+.sys_cpy_set:
     mov     qword [rel g_chat_pos], 0
     call    model_reset_state
     mov     dil, VGA_ATTR_CYAN
@@ -1831,6 +1841,7 @@ msg_sys_cur:    db "[chat] system: ", 0
 msg_sys_none:   db "(none)", 0
 msg_sys_set:    db "[chat] system prompt set (ctx=0/", 0
 msg_sys_cleared: db "[chat] system prompt cleared (ctx=0/", 0
+msg_sys_trunc:  db "[WARN] system prompt too long; truncated to 16383 bytes", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_prompt_trunc: db "[WARN] prompt longer than context window; input truncated to fit", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
@@ -1950,7 +1961,7 @@ cpu_brand_raw:    resb 64
 g_cpu_brand:      resb 64
 g_cmdline_buf:    resb CMDLINE_BUF_SIZE
 opt_prompt_buf:   resb CMDLINE_BUF_SIZE
-g_sys_prompt_buf: resb 1024
+g_sys_prompt_buf: resb SYS_PROMPT_BUF_SIZE
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE
