@@ -6,8 +6,10 @@ import json
 import os
 import re
 import shutil
+import importlib.util
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -128,6 +130,84 @@ _FENCE_BLOCK_RE = re.compile(
 _SEARCH_SKIP_DIRS: frozenset[str] = frozenset({".git", ".venv", "__pycache__", "node_modules"})
 _MAX_SEARCH_FILE_BYTES: int = 2 * 1024 * 1024
 _MAX_SEARCH_PREVIEW_LINES: int = 25
+_MAX_SEARCH_FILES: int = 5000
+_MAX_SEARCH_SECONDS: float = 5.0
+_MAX_READ_BYTES: int = _MAX_SEARCH_FILE_BYTES
+_PYTEST_TIMEOUT_S: int = 15
+_POST_KILL_GRACE_S: float = 2.0
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill `proc` and all of its descendants (best effort)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        else:
+            import signal
+
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def run_bounded(
+    argv: list[str],
+    *,
+    cwd: str | Path,
+    timeout: float,
+    env: dict[str, str] | None = None,
+) -> tuple[int | None, str, str, bool]:
+    """Run `argv` with a hard deadline; return (returncode, stdout, stderr, timed_out).
+
+    On timeout the whole process tree is killed and a second bounded `communicate`
+    ensures a surviving grandchild holding the pipes cannot hang the caller.
+    """
+    kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        shell=False,
+        **kwargs,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        pass
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
+    _kill_process_tree(proc)
+    try:
+        out, err = proc.communicate(timeout=_POST_KILL_GRACE_S)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        err = exc.stderr if isinstance(exc.stderr, str) else ""
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except Exception:
+                pass
+    return proc.returncode, out or "", err or "", True
 
 
 def build_tool_primer(include_coop: bool = True) -> str:
@@ -361,12 +441,48 @@ class ToolExecutor:
         peer_query_fn: Callable[[str, str], str] | None = None,
         scratch_root: Path | None = None,
         max_peer_prompt_bytes: int = PEER_PROMPT_BYTES,
+        pytest_timeout: float = _PYTEST_TIMEOUT_S,
     ) -> None:
         self.cwd: Path = (cwd or Path.cwd()).resolve()
         self.scratch_root: Path = (scratch_root or (self.cwd / "scratch")).resolve()
         self.max_result_bytes = max_result_bytes
         self.peer_query_fn = peer_query_fn
         self.max_peer_prompt_bytes = max_peer_prompt_bytes
+        self.pytest_timeout = pytest_timeout
+        self.search_seconds = _MAX_SEARCH_SECONDS
+
+    def is_in_workspace(self, path: str | Path) -> bool:
+        """Return True iff `path` resolves inside `self.cwd` or `self.scratch_root`."""
+        raw = str(path).strip() if path is not None else ""
+        if not raw:
+            return False
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = self.cwd / candidate
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            return False
+        return resolved.is_relative_to(self.cwd) or resolved.is_relative_to(self.scratch_root)
+
+    def needs_confirmation(self, call: ToolCall) -> bool:
+        """Single policy: does `call` need explicit user approval (unless auto-approve)?"""
+        args = _normalize_arguments(call.arguments)
+        name = call.name
+        if name in {"read_file", "list_dir", "search_text"}:
+            raw = args.get("path")
+            if name != "read_file" and (not isinstance(raw, str) or not raw.strip()):
+                raw = "."
+            if not isinstance(raw, str) or not raw.strip():
+                return False  # executor will report the missing path
+            return not self.is_in_workspace(raw)
+        if name == "write_file":
+            return not self.is_in_scratch(str(args.get("path", "") or ""))
+        if name in {"run_pytest", "powershell"}:
+            return True
+        if name in {"ask_vm", "ask_coder"}:
+            return False
+        return True  # unknown tools: fail closed
 
     def is_in_scratch(self, path: str | Path) -> bool:
         """Return True iff `path` resolves strictly inside `self.scratch_root`."""
@@ -398,8 +514,19 @@ class ToolExecutor:
         if not target.is_file():
             return ToolResult(name="read_file", ok=False, output=f"File not found: {target}")
 
-        content = target.read_text(encoding="utf-8", errors="replace")
-        lines = content.splitlines()
+        lines: list[str] = []
+        chunks: list[str] = []
+        byte_size = 0
+        capped = False
+        with target.open("r", encoding="utf-8", errors="replace", newline=None) as fh:
+            for raw_line in fh:
+                byte_size += len(raw_line.encode("utf-8"))
+                if byte_size > _MAX_READ_BYTES:
+                    capped = True
+                    break
+                chunks.append(raw_line)
+                lines.append(raw_line.rstrip("\n"))
+        content = "".join(chunks)
         start_idx = _coerce_optional_int(start_line)
         end_idx = _coerce_optional_int(end_line)
 
@@ -417,11 +544,11 @@ class ToolExecutor:
         else:
             body = content
 
-        byte_size = len(content.encode("utf-8"))
-        header = f"[file={target.name} lines={len(lines)} bytes={byte_size}]"
+        cap_note = f" truncated>{_MAX_READ_BYTES}" if capped else ""
+        header = f"[file={target.name} lines={len(lines)} bytes={byte_size}{cap_note}]"
         payload = f"{header}\n{body}" if body else header
         out, truncated = truncate_utf8(payload, self.max_result_bytes)
-        return ToolResult(name="read_file", ok=True, output=out, truncated=truncated)
+        return ToolResult(name="read_file", ok=True, output=out, truncated=truncated or capped)
 
     def write_file(
         self,
@@ -495,21 +622,32 @@ class ToolExecutor:
             rx = re.compile(re.escape(pattern), re.IGNORECASE)
 
         is_single_file = target.is_file()
+        started = time.monotonic()
+        stopped_early = ""
         if is_single_file:
             files = [target]
         elif target.is_dir():
             files = []
-            for entry in sorted(target.rglob("*"), key=lambda p: p.as_posix().lower()):
-                if not entry.is_file():
-                    continue
-                if any(part in _SEARCH_SKIP_DIRS for part in entry.relative_to(target).parts):
-                    continue
-                try:
-                    if entry.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+            for root, dirs, names in os.walk(target):
+                dirs[:] = sorted(d for d in dirs if d not in _SEARCH_SKIP_DIRS)
+                for name in sorted(names, key=str.lower):
+                    entry = Path(root) / name
+                    if len(files) >= _MAX_SEARCH_FILES:
+                        stopped_early = f"limit {_MAX_SEARCH_FILES} souborů"
+                        break
+                    if time.monotonic() - started > self.search_seconds:
+                        stopped_early = f"časový limit {self.search_seconds:g}s"
+                        break
+                    try:
+                        if entry.is_symlink() or not entry.is_file():
+                            continue
+                        if entry.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                            continue
+                    except OSError:
                         continue
-                except OSError:
-                    continue
-                files.append(entry)
+                    files.append(entry)
+                if stopped_early:
+                    break
         else:
             return ToolResult(
                 name="search_text",
@@ -523,6 +661,9 @@ class ToolExecutor:
         previews: list[str] = []
 
         for file_path in files:
+            if time.monotonic() - started > self.search_seconds:
+                stopped_early = stopped_early or f"časový limit {self.search_seconds:g}s"
+                break
             try:
                 content = file_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -552,6 +693,8 @@ class ToolExecutor:
             f"matches={total_matches} lines={matched_lines} files={matched_files}]"
         )
         body = "\n".join(previews) if previews else "(no matches)"
+        if stopped_early:
+            header += f"\n[hledání předčasně ukončeno: {stopped_early}; výsledky jsou neúplné]"
         out, truncated = truncate_utf8(f"{header}\n{body}", self.max_result_bytes)
         return ToolResult(name="search_text", ok=True, output=out, truncated=truncated)
 
@@ -575,30 +718,23 @@ class ToolExecutor:
             f"$OutputEncoding = [Console]::OutputEncoding; {command}"
         )
 
-        try:
-            proc = subprocess.run(
-                [exe, "-NoProfile", "-NonInteractive", "-Command", wrapped],
-                cwd=self.cwd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=clamped,
-            )
-        except subprocess.TimeoutExpired:
+        returncode, stdout, stderr, timed_out = run_bounded(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", wrapped],
+            cwd=self.cwd,
+            timeout=clamped,
+        )
+        if timed_out:
             return ToolResult(
                 name="powershell",
                 ok=False,
                 output=f"Command timed out after {clamped}s",
             )
 
-        stdout = proc.stdout.strip()
-        stderr = proc.stderr.strip()
-        summary = f"exit_code={proc.returncode} | stdout={stdout} | stderr={stderr}"
+        summary = f"exit_code={returncode} | stdout={stdout.strip()} | stderr={stderr.strip()}"
         out, truncated = truncate_utf8(summary, self.max_result_bytes)
         return ToolResult(
             name="powershell",
-            ok=proc.returncode == 0,
+            ok=returncode == 0,
             output=out,
             truncated=truncated,
         )
@@ -630,36 +766,37 @@ class ToolExecutor:
                 output=f"Path not found: {target}",
             )
 
+        if importlib.util.find_spec("pytest") is None:
+            return ToolResult(
+                name="run_pytest",
+                ok=False,
+                output="pytest není nainstalován (pip install pytest)",
+            )
+
         run_cwd = target if target.is_dir() else target.parent
         env = os.environ.copy()
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{run_cwd}{os.pathsep}{existing_pp}" if existing_pp else str(run_cwd)
 
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "--tb=short", str(target)],
-                cwd=str(run_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                shell=False,
-                timeout=15,
-            )
-        except subprocess.TimeoutExpired:
+        returncode, stdout, stderr, timed_out = run_bounded(
+            [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", str(target)],
+            cwd=run_cwd,
+            env=env,
+            timeout=self.pytest_timeout,
+        )
+        if timed_out:
             return ToolResult(
                 name="run_pytest",
                 ok=False,
-                output="pytest timed out after 15s",
+                output=f"pytest timed out after {self.pytest_timeout:g}s",
             )
 
-        parts = [part for part in (proc.stdout.strip(), proc.stderr.strip()) if part]
-        combined = "\n".join(parts) if parts else f"exit_code={proc.returncode}"
+        parts = [part for part in (stdout.strip(), stderr.strip()) if part]
+        combined = "\n".join(parts) if parts else f"exit_code={returncode}"
         out, truncated = truncate_utf8(combined, self.max_result_bytes)
         return ToolResult(
             name="run_pytest",
-            ok=proc.returncode == 0,
+            ok=returncode == 0,
             output=out,
             truncated=truncated,
         )

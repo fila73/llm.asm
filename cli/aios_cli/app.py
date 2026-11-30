@@ -137,6 +137,14 @@ _SAMPLING_MODE_RE = re.compile(r"\[mode\]\s+temp=([0-9.]+)\s+topp=([0-9.]+)\s+se
 
 _EMOJI_TOKEN_RE = re.compile(r":([a-z0-9_+-]*)$")
 
+_CONTROL_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def strip_control_chars(text: str) -> str:
+    """Drop C0 control characters (incl. ESC) except newline and tab, plus DEL."""
+    return _CONTROL_CHARS_RE.sub("", text)
+
+
 PEER_ALLOWED_TOOLS: frozenset[str] = frozenset({"write_file", "read_file", "run_pytest"})
 
 
@@ -356,6 +364,8 @@ class AiosReplApp:
         self.history_path = history_path or (Path.home() / ".aios_cli_history")
         self.tools_enabled = tools_enabled
         self.auto_approve = auto_approve
+        self.session_approved: set[str] = set()
+        self._active_confirm_fn = None
         self.max_tool_steps = max_tool_steps
         self.workflow_mode = workflow_mode
         self.max_retries = max(1, max_retries)
@@ -424,6 +434,11 @@ class AiosReplApp:
         if not self.coop_enabled:
             raise RuntimeError("Cooperation is disabled (/coop off)")
         profile = resolve_vm_target(target)
+        if profile.vmid == self.transport.vmid:
+            raise RuntimeError(
+                f"ask_vm: cíl '{target}' je právě aktivní VM {profile.vmid}; "
+                "dotaz sám na sebe by zablokoval sériovou linku"
+            )
         res = self.query_peer_vm(
             profile.vmid,
             prompt,
@@ -536,14 +551,26 @@ class AiosReplApp:
                     ok=False,
                     output=f"Tool '{call.name}' is not allowed in peer mode",
                 )
-            elif call.name in {"write_file", "run_pytest"} and not self.tool_executor.is_in_scratch(
-                str(call.arguments.get("path", "."))
+            elif call.name == "write_file" and not self.tool_executor.is_in_scratch(
+                str(call.arguments.get("path", ""))
             ):
                 tr = ToolResult(
                     name=call.name,
                     ok=False,
-                    output="Refused: peer writes/pytest allowed only inside scratch/",
+                    output="Refused: peer writes allowed only inside scratch/",
                 )
+            elif call.name == "read_file" and self.tool_executor.needs_confirmation(call):
+                tr = ToolResult(
+                    name=call.name,
+                    ok=False,
+                    output="Refused: peer reads allowed only inside workspace and scratch/",
+                )
+            elif (
+                call.name == "run_pytest"
+                and not self._tool_is_approved(call.name)
+                and not self._confirm_tool_call(call, confirm_tool_fn=self._active_confirm_fn)
+            ):
+                tr = ToolResult(name=call.name, ok=False, output="Denied by user")
             else:
                 tr = self.tool_executor.execute(call)
                 if tr.ok and call.name == "write_file":
@@ -778,7 +805,7 @@ class AiosReplApp:
         border = "green" if result.ok else "red"
         self.console.print(
             Panel(
-                Text(result.output),
+                Text(strip_control_chars(result.output)),
                 title=heading,
                 title_align="left",
                 border_style=border,
@@ -786,14 +813,17 @@ class AiosReplApp:
             )
         )
 
+    def _tool_is_approved(self, name: str) -> bool:
+        return self.auto_approve or name in self.session_approved
+
     def _confirm_tool_call(self, call: ToolCall, confirm_tool_fn=None) -> bool:
         if confirm_tool_fn is not None:
             answer = str(confirm_tool_fn(call))
         else:
-            answer = input(f"Spustit {call.name}? [y/N/a(lways)]: ")
+            answer = input(f"Spustit {call.name}? [y/N/a = vždy pro {call.name}]: ")
         choice = answer.strip().lower()
         if choice in {"a", "always"}:
-            self.auto_approve = True
+            self.session_approved.add(call.name)
             return True
         return choice in {"y", "yes"}
 
@@ -815,6 +845,7 @@ class AiosReplApp:
             return
         if sub == "ask":
             self.auto_approve = False
+            self.session_approved.clear()
             self.console.print("[cyan]Lokální nástroje: vyžadovat potvrzení pro mutující akce.[/cyan]")
             return
         if sub in {"", "list"}:
@@ -1189,6 +1220,7 @@ class AiosReplApp:
     ) -> tuple[TurnResult, str, list[tuple[ToolCall, ToolResult]]]:
         """Execute up to `self.max_tool_steps` tool calls emitted by the model."""
         attempt_tools: list[tuple[ToolCall, ToolResult]] = []
+        self._active_confirm_fn = confirm_tool_fn
         allowed = self._allowed_tool_names()
         tool_calls = parse_tool_calls(ans_txt, allowed_names=allowed)
         steps = 0
@@ -1197,12 +1229,10 @@ class AiosReplApp:
             call = tool_calls[0]
             self._print_tool_call(call)
 
-            spec = TOOL_SPECS[call.name]
-            in_scratch_write = (
-                call.name == "write_file"
-                and self.tool_executor.is_in_scratch(str(call.arguments.get("path", "")))
-            )
-            if spec.mutating and not self.auto_approve and not in_scratch_write:
+            if (
+                not self._tool_is_approved(call.name)
+                and self.tool_executor.needs_confirmation(call)
+            ):
                 if self._confirm_tool_call(call, confirm_tool_fn=confirm_tool_fn):
                     res = self.tool_executor.execute(call)
                 else:
@@ -1224,6 +1254,7 @@ class AiosReplApp:
                 history_prompt=followup_prompt,
             )
             tool_calls = parse_tool_calls(ans_txt, allowed_names=allowed)
+        self._active_confirm_fn = None
         return result, ans_txt, attempt_tools
 
     def _run_llm_sanity_check(
@@ -1818,6 +1849,9 @@ class AiosReplApp:
 
             try:
                 should_continue = self.handle_input(user_text)
+            except KeyboardInterrupt:
+                self.console.print("[yellow]Přerušeno (Ctrl+C) – návrat na prompt.[/yellow]")
+                continue
             except Exception as exc:
                 self.console.print(f"[red]Chyba komunikace: {exc}[/red]")
                 continue

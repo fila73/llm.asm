@@ -356,8 +356,16 @@ def test_bounded_peer_tool_loop_on_coder_and_routing_header(tmp_path: Path) -> N
         '<tool_call>{"name":"ask_vm","arguments":{"target":"coder","prompt":"Write dbl and test in scratch/t1"}}</tool_call>',
         "Done: scratch/t1/mod.py passed.",
     ]
-    res = app.send_and_render("Create dbl")
+    peer_prompts: list[str] = []
+
+    def _peer_confirm(call: ToolCall) -> str:
+        peer_prompts.append(call.name)
+        return "y"
+
+    res = app.send_and_render("Create dbl", confirm_tool_fn=_peer_confirm)
     assert res is not None
+    # peer run_pytest executes model-written code: it must go through the confirmation prompt
+    assert peer_prompts == ["run_pytest"]
     assert "scratch/t1/mod.py" in res.answer
     assert (tmp_path / "scratch" / "t1" / "mod.py").is_file()
     assert (tmp_path / "scratch" / "t1" / "test_mod.py").is_file()
@@ -377,7 +385,7 @@ def test_bounded_peer_tool_loop_on_coder_and_routing_header(tmp_path: Path) -> N
     reply = app._tool_peer_query("coder", "Try disallowed tools")
     assert "<tool_response>[ask_vm error] Tool 'ask_vm' is not allowed in peer mode</tool_response>" in coder_peer.sent_lines
     assert "<tool_response>[powershell error] Tool 'powershell' is not allowed in peer mode</tool_response>" in coder_peer.sent_lines
-    assert "<tool_response>[write_file error] Refused: peer writes/pytest allowed only inside scratch/</tool_response>" in coder_peer.sent_lines
+    assert "<tool_response>[write_file error] Refused: peer writes allowed only inside scratch/</tool_response>" in coder_peer.sent_lines
     assert not (tmp_path / "outside.py").exists()
     # Initial prompt + 3 tool responses = 4 lines sent (loop stopped at max_peer_tool_steps=3)
     assert len(coder_peer.sent_lines) == 4

@@ -263,7 +263,7 @@ def test_app_mutating_tool_confirmation_deny_once_always(tmp_path: Path) -> None
     assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "accepted"
     assert app.auto_approve is False
 
-    # Approve always with 'a' -> subsequent mutating call does not prompt
+    # Approve always with 'a' -> approves only that tool name for the session
     prompts_seen: list[str] = []
 
     def _confirm_always(call: ToolCall) -> str:
@@ -278,8 +278,10 @@ def test_app_mutating_tool_confirmation_deny_once_always(tmp_path: Path) -> None
     res = app.send_and_render("Do both", confirm_tool_fn=_confirm_always)
     assert res is not None
     assert res.answer == "Both done."
-    assert prompts_seen == ["write_file"]
-    assert app.auto_approve is True
+    # 'a' is scoped to the tool NAME: powershell still prompts, global auto_approve stays off
+    assert prompts_seen == ["write_file", "powershell"]
+    assert app.auto_approve is False
+    assert app.session_approved == {"write_file", "powershell"}
     assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "1"
 
 
@@ -410,3 +412,220 @@ def test_ask_vm_and_ask_coder_tools_and_coop_toggle(tmp_path: Path) -> None:
     before_coder = len(coder_peer.sent_lines)
     app.send_and_render("try coop off")
     assert len(coder_peer.sent_lines) == before_coder
+
+
+# ---------------------------------------------------------------------------
+# Tool-layer hardening: policy lives in ToolExecutor, app.py only asks
+# ---------------------------------------------------------------------------
+
+import json
+import time
+
+import pytest
+
+from aios_cli import tools as tools_mod
+
+
+def _call(name: str, **args) -> ToolCall:
+    return ToolCall(name=name, arguments=args)
+
+
+def test_needs_confirmation_policy_matrix(tmp_path: Path) -> None:
+    ex = ToolExecutor(cwd=tmp_path)
+    outside = tmp_path.parent / "outside.txt"
+    assert ex.needs_confirmation(_call("read_file", path="a.txt")) is False
+    assert ex.needs_confirmation(_call("read_file", path="scratch/a.txt")) is False
+    assert ex.needs_confirmation(_call("read_file", path="../outside.txt")) is True
+    assert ex.needs_confirmation(_call("read_file", path=str(outside))) is True
+    assert ex.needs_confirmation(_call("list_dir")) is False
+    assert ex.needs_confirmation(_call("list_dir", path="..")) is True
+    assert ex.needs_confirmation(_call("search_text", path=str(tmp_path.parent), pattern="x")) is True
+    assert ex.needs_confirmation(_call("write_file", path="scratch/x.py", content="")) is False
+    assert ex.needs_confirmation(_call("write_file", path="x.py", content="")) is True
+    assert ex.needs_confirmation(_call("run_pytest")) is True
+    assert ex.needs_confirmation(_call("powershell", command="ls")) is True
+    assert ex.needs_confirmation(_call("ask_vm", target="coder", prompt="p")) is False
+    assert ex.needs_confirmation(_call("ask_coder", prompt="p")) is False
+
+
+def _tool_call_text(name: str, **args) -> str:
+    return "<tool_call>" + json.dumps({"name": name, "arguments": args}) + "</tool_call>"
+
+
+@pytest.mark.parametrize("kind", ["dotdot", "absolute"])
+def test_main_loop_read_outside_workspace_prompts_and_can_be_denied(tmp_path: Path, kind: str) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+    app, transport, _ = _make_test_app(work)
+    target = "../secret.txt" if kind == "dotdot" else str(tmp_path / "secret.txt").replace("\\", "/")
+    transport.canned_responses = [_tool_call_text("read_file", path=target), "Nope."]
+    seen: list[str] = []
+
+    def _confirm(call: ToolCall) -> str:
+        seen.append(call.name)
+        return "n"
+
+    app.send_and_render("read it", confirm_tool_fn=_confirm)
+    assert seen == ["read_file"]
+    assert "TOP_SECRET" not in transport.sent_lines[1]
+    assert "Denied by user" in transport.sent_lines[1]
+
+
+def test_scratch_write_then_pytest_prompts_in_ask_mode_but_not_under_auto_approve(tmp_path: Path) -> None:
+    def _script() -> list[str]:
+        return [
+            _tool_call_text("write_file", path="scratch/t/test_a.py", content="def test_a():\n    assert True\n"),
+            _tool_call_text("run_pytest", path="scratch/t/test_a.py"),
+            "done",
+        ]
+
+    (tmp_path / "ask").mkdir()
+    app, transport, _ = _make_test_app(tmp_path / "ask")
+    transport.canned_responses = _script()
+    seen: list[str] = []
+
+    def _confirm(call: ToolCall) -> str:
+        seen.append(call.name)
+        return "n"
+
+    app.send_and_render("go", confirm_tool_fn=_confirm)
+    assert seen == ["run_pytest"]
+    assert "[run_pytest error] Denied by user" in transport.sent_lines[-1]
+
+    (tmp_path / "auto").mkdir()
+    app2, transport2, _ = _make_test_app(tmp_path / "auto", auto_approve=True)
+    transport2.canned_responses = _script()
+    seen2: list[str] = []
+    app2.send_and_render("go", confirm_tool_fn=lambda c: seen2.append(c.name) or "n")
+    assert seen2 == []
+    assert "[run_pytest ok]" in transport2.sent_lines[-1]
+
+
+def test_always_answer_is_scoped_to_tool_name_and_cleared_by_tools_ask(tmp_path: Path) -> None:
+    app, _transport, _ = _make_test_app(tmp_path)
+    assert app._confirm_tool_call(_call("run_pytest"), confirm_tool_fn=lambda _c: "a") is True
+    assert app.auto_approve is False
+    assert app._tool_is_approved("run_pytest") is True
+    assert app._tool_is_approved("powershell") is False
+    app.handle_input("/tools ask")
+    assert app._tool_is_approved("run_pytest") is False
+
+
+def _peer_app(tmp_path: Path, **kwargs):
+    app, transport, buf = _make_test_app(tmp_path, **kwargs)
+    transport.vmid = 252
+    return app, transport, transport.clone_for_vm(253), buf
+
+
+@pytest.mark.parametrize("kind", ["dotdot", "absolute"])
+def test_peer_loop_refuses_read_outside_workspace(tmp_path: Path, kind: str) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+    app, _t, peer, _ = _peer_app(work)
+    target = "../secret.txt" if kind == "dotdot" else str(tmp_path / "secret.txt").replace("\\", "/")
+    peer.canned_responses = [_tool_call_text("read_file", path=target), "final"]
+    app._tool_peer_query("coder", "read secret")
+    assert any("Refused" in line for line in peer.sent_lines)
+    assert not any("TOP_SECRET" in line for line in peer.sent_lines)
+
+
+def test_peer_run_pytest_with_empty_path_runs_when_approved_and_asks_otherwise(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "test_ok.py").write_text("def test_ok():\n    assert 1\n", encoding="utf-8")
+    call = '<tool_call>{"name":"run_pytest","arguments":{}}</tool_call>'
+
+    app, _t, peer, _ = _peer_app(tmp_path, auto_approve=True)
+    peer.canned_responses = [call, "final"]
+    app._tool_peer_query("coder", "run tests")
+    assert "[run_pytest ok]" in peer.sent_lines[-1]
+    assert "1 passed" in peer.sent_lines[-1]
+
+    # not approved + confirmation answered "no" -> refused, nothing executed
+    app2, _t2, peer2, _ = _peer_app(tmp_path)
+    app2._active_confirm_fn = lambda _c: "n"
+    peer2.canned_responses = [call, "final"]
+    app2._tool_peer_query("coder", "run tests")
+    assert "[run_pytest error] Denied by user" in peer2.sent_lines[-1]
+
+
+def test_ask_vm_refuses_self_target(tmp_path: Path) -> None:
+    app, transport, _ = _make_test_app(tmp_path)
+    transport.vmid = 253
+    res = app.tool_executor.execute(_call("ask_vm", target="coder", prompt="hello"))
+    assert res.ok is False
+    assert "aktivní VM 253" in res.output
+
+
+def test_run_pytest_timeout_kills_process_tree_and_returns_promptly(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "test_hang.py").write_text(
+        "import subprocess, sys, time\n"
+        "def test_hang():\n"
+        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    ex = ToolExecutor(cwd=tmp_path, pytest_timeout=3)
+    t0 = time.monotonic()
+    res = ex.execute(_call("run_pytest", path="test_hang.py"))
+    elapsed = time.monotonic() - t0
+    assert res.ok is False
+    assert "timed out" in res.output
+    assert elapsed < 20
+
+
+def test_run_pytest_reports_missing_pytest(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "scratch").mkdir()
+    real = tools_mod.importlib.util.find_spec
+    monkeypatch.setattr(
+        tools_mod.importlib.util, "find_spec", lambda name, *a, **k: None if name == "pytest" else real(name, *a, **k)
+    )
+    res = ToolExecutor(cwd=tmp_path).execute(_call("run_pytest"))
+    assert res.ok is False
+    assert "pytest není nainstalován" in res.output
+
+
+def test_search_text_stops_early_and_skips_heavy_dirs(tmp_path: Path, monkeypatch) -> None:
+    for i in range(10):
+        (tmp_path / f"f{i}.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "skip.txt").write_text("needle\n", encoding="utf-8")
+    ex = ToolExecutor(cwd=tmp_path, max_result_bytes=2000)
+
+    full = ex.execute(_call("search_text", path=".", pattern="needle"))
+    assert "files=10]" in full.output
+    assert "předčasně" not in full.output
+
+    monkeypatch.setattr(tools_mod, "_MAX_SEARCH_FILES", 3)
+    capped = ex.execute(_call("search_text", path=".", pattern="needle"))
+    assert "files=3]" in capped.output
+    assert "předčasně ukončeno" in capped.output
+
+    monkeypatch.setattr(tools_mod, "_MAX_SEARCH_FILES", 5000)
+    ex.search_seconds = -1.0
+    timed = ex.execute(_call("search_text", path=".", pattern="needle"))
+    assert "předčasně ukončeno" in timed.output
+
+
+def test_read_file_stops_at_byte_cap(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "big.txt").write_text("0123456789\n" * 100, encoding="utf-8")
+    monkeypatch.setattr(tools_mod, "_MAX_READ_BYTES", 100)
+    res = ToolExecutor(cwd=tmp_path, max_result_bytes=5000).execute(_call("read_file", path="big.txt"))
+    assert res.ok is True
+    assert res.truncated is True
+    assert "truncated>100" in res.output
+    assert len(res.output.encode("utf-8")) < 300
+
+
+def test_print_tool_result_strips_control_characters_but_model_text_unchanged(tmp_path: Path) -> None:
+    app, _t, buf = _make_test_app(tmp_path)
+    res = ToolResult(name="powershell", ok=True, output="a\x1b[31mred\x1b[0m\x07b\nc")
+    app._print_tool_result(res)
+    printed = buf.getvalue()
+    assert "\x1b" not in printed and "\x07" not in printed
+    assert "a[31mred[0mb" in printed
+    assert "\x1b" in res.output
