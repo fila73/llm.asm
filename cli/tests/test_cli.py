@@ -1070,6 +1070,54 @@ def test_relay_script_roundtrip_16kib_with_echo_server() -> None:
     assert answer == "ok answer"
 
 
+def test_relay_script_peer_close_while_draining_echo_after_full_send_is_not_an_error() -> None:
+    """Echo, prompt and EOF may all arrive before the send loop's last drain (seen as a flaky 16 KiB test)."""
+    import base64
+    import socket
+    import subprocess
+    import sys
+    import threading
+
+    from aios_cli.transport import _build_remote_relay_script
+
+    payload = "hello"
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def serve() -> None:
+        conn, _ = srv.accept()
+        received = bytearray()
+        while not received.endswith(b"\r\n"):
+            data = conn.recv(64)
+            if not data:
+                return
+            received.extend(data)
+            conn.sendall(data)
+        conn.sendall(b"\nok answer\nasm-llm> ")
+        conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    script = _build_remote_relay_script(
+        252, base64.b64encode(payload.encode("utf-8")).decode("ascii"), timeout=10.0, max_total_timeout=30.0
+    )
+    send_line = "sock.sendall(data[sent:sent + CHUNK])"
+    assert send_line in script
+    # Delay the drain so the peer has echoed, answered and closed before the first select().
+    script = (
+        script.replace("socket.AF_UNIX", "socket.AF_INET")
+        .replace("sock.connect(sock_path)", f"sock.connect(('127.0.0.1', {port}))")
+        .replace(send_line, send_line + "; time.sleep(0.5)")
+    )
+    res = subprocess.run([sys.executable, "-u", "-"], input=script.encode("utf-8"), capture_output=True, timeout=60)
+    t.join(timeout=5)
+    srv.close()
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")
+    assert res.stdout.endswith(b"ok answer\nasm-llm> ")
+
+
 def test_relay_script_prompt_seen_during_echo_drain_does_not_wait_for_idle_timeout() -> None:
     """The prompt may arrive while the send loop drains echo; the socket stays open afterwards."""
     import base64

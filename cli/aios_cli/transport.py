@@ -410,6 +410,8 @@ while sent < len(data):
         if r:
             got = sock.recv(4096)
             if not got:
+                if sent >= len(data):
+                    break  # whole line is out; the read loop below handles EOF
                 raise ConnectionError("serial socket closed during send")
             echoed += len(got)
             buf.extend(got)
