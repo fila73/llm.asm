@@ -35,6 +35,8 @@ extern vga_clear
 extern vga_set_color
 extern console_write
 extern console_write_cstr
+extern g_map_limit
+extern g_model_err
 extern console_readline
 extern timer_init
 extern timer_ns
@@ -168,9 +170,9 @@ kernel_main:
     mov     r13, [rel g_cmd_model_addr]
     test    r13, r13
     jz      .try_nvdimm_model
-    mov     rax, 0x8000000000           ; 512 GiB identity-map limit
-    cmp     r13, rax
-    jae     .err_no_module
+    lea     rcx, [r13 + 4096]           ; header page must be identity-mapped
+    cmp     rcx, [rel g_map_limit]      ; (4 GiB without pdpe1gb, else 512 GiB)
+    ja      .err_unmapped
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
     mov     r15, [rel g_cmd_model_size]
@@ -180,6 +182,10 @@ kernel_main:
 .cmd_have_size:
     test    r15, r15
     jz      .err_model
+    mov     rcx, [rel g_map_limit]
+    sub     rcx, r13                    ; bytes mapped from r13 on (>= 4096)
+    cmp     r15, rcx                    ; whole model must be mapped (no wrap)
+    ja      .err_unmapped
     lea     r14, [r13 + r15]
     lea     rax, [rel src_cmdline]
     mov     [rel g_mod_src_ptr], rax
@@ -190,14 +196,18 @@ kernel_main:
     test    rax, rax
     jz      .err_no_module
     mov     r13, rax
-    mov     rax, 0x8000000000           ; 512 GiB identity-map limit
-    cmp     r13, rax
-    jae     .err_no_module
+    lea     rcx, [r13 + 4096]           ; header page must be identity-mapped
+    cmp     rcx, [rel g_map_limit]      ; (4 GiB without pdpe1gb, else 512 GiB)
+    ja      .err_unmapped
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
     mov     r15, [r13 + HDR_FILE_SIZE]
     test    r15, r15
     jz      .err_model
+    mov     rcx, [rel g_map_limit]
+    sub     rcx, r13                    ; bytes mapped from r13 on (>= 4096)
+    cmp     r15, rcx                    ; whole model must be mapped (no wrap)
+    ja      .err_unmapped
     lea     r14, [r13 + r15]
     lea     rax, [rel src_nvdimm]
     mov     [rel g_mod_src_ptr], rax
@@ -499,13 +509,23 @@ kernel_main:
     mov     al, [rbx + rcx]
     test    al, al
     jz      .sys_cpy_done
-    cmp     ecx, 1023
-    jae     .sys_cpy_done
+    cmp     ecx, SYS_PROMPT_BUF_SIZE - 1
+    jae     .sys_cpy_trunc
     mov     [rdi + rcx], al
     inc     ecx
     jmp     .sys_cpy_lp
+.sys_cpy_trunc:
+    ; Unreachable with LINE_BUF_SIZE == SYS_PROMPT_BUF_SIZE, but never truncate silently
+    mov     byte [rdi + rcx], 0
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_trunc]
+    call    write_cstr
+    jmp     .sys_cpy_set
 .sys_cpy_done:
     mov     byte [rdi + rcx], 0
+.sys_cpy_set:
     mov     qword [rel g_chat_pos], 0
     call    model_reset_state
     mov     dil, VGA_ATTR_CYAN
@@ -648,7 +668,23 @@ kernel_main:
 .err_oom:
     lea     rdi, [rel msg_err_oom]
     jmp     .fatal
+.err_unmapped:
+    lea     rdi, [rel msg_err_unmapped]
+    jmp     .fatal
 .err_model:
+    mov     rax, [rel g_model_err]      ; header-check reason from model_init (or 0)
+    test    rax, rax
+    jz      .err_model_generic
+    push    rax
+    mov     dil, VGA_ATTR_RED
+    call    vga_set_color
+    lea     rdi, [rel msg_err_hdr]
+    call    console_write_cstr
+    pop     rdi
+    call    console_write_cstr
+    lea     rdi, [rel msg_nl]
+    jmp     .fatal
+.err_model_generic:
     lea     rdi, [rel msg_err_model]
 .fatal:
     push    rdi
@@ -719,10 +755,92 @@ run_inference:
     cmp     byte [rel g_sys_prompt_buf], 0
     jne     .build_prompt
 .ctx_room_ok:
+    ; Prompt limit L = max_seq - min(64, max_seq/2): leave room to generate.
+    ; Invariant here: r12 > L implies g_chat_pos == 0 (the room check above
+    ; resets the chat whenever pos + n_prompt + 64 would not fit).
     mov     rax, [rbp + CTX_MAX_SEQ]
+    mov     rcx, rax
+    shr     rcx, 1
+    cmp     rcx, 64
+    jbe     .rsv_ok
+    mov     ecx, 64
+.rsv_ok:
+    sub     rax, rcx                    ; rax = L
     cmp     r12, rax
     jbe     .prompt_len_ok
+    mov     r13, rax                    ; r13 = L (r13..r15 are free until prefill)
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_prompt_trunc]
+    call    write_cstr
+    cmp     dword [rel opt_raw], 0
+    jne     .trunc_keep_head            ; raw mode: no template, keep first L tokens
+    ; S = chat-template suffix length: 5, plus 4 for the empty think block
+    mov     r14d, 5
+    cmp     dword [rel opt_think], 0
+    jne     .trunc_have_s
+    add     r14d, 4
+.trunc_have_s:
+    ; Find the user-turn prefix <|im_start|> user, scanning back from r12-S-3
+    mov     r15, [rbp + CTX_BUF_PROMPT]
+    lea     rcx, [r14 + 3]
+    cmp     r12, rcx
+    jb      .trunc_rebuild
+    mov     rdx, r12
+    sub     rdx, rcx
+.trunc_find_user:
+    cmp     dword [r15 + rdx*4], TOK_IM_START
+    jne     .trunc_find_next
+    cmp     dword [r15 + rdx*4 + 4], TOK_USER
+    je      .trunc_found_user
+.trunc_find_next:
+    test    rdx, rdx
+    jz      .trunc_rebuild
+    dec     rdx
+    jmp     .trunc_find_user
+.trunc_found_user:
+    ; Need user_text_start (rdx + 3) + S <= L, else the system prompt is too long
+    lea     rcx, [rdx + r14 + 3]
+    cmp     rcx, r13
+    ja      .trunc_rebuild
+    ; Move the suffix tokens [r12 - S, r12) down to [L - S, L)  (dst < src)
+    mov     rdi, r13
+    sub     rdi, r14
+    mov     rsi, r12
+    sub     rsi, r14
+.trunc_mv:
+    mov     eax, [r15 + rsi*4]
+    mov     [r15 + rdi*4], eax
+    inc     rsi
+    inc     rdi
+    cmp     rsi, r12
+    jb      .trunc_mv
+.trunc_keep_head:
+    mov     r12, r13
+    jmp     .prompt_len_ok
+.trunc_rebuild:
+    ; System prompt alone does not fit: re-encode with max_toks = L. The
+    ; tokenizer then caps the system/user text and always keeps the tags.
+    ; g_chat_pos == 0 here, so the system prompt (if any) belongs in this turn.
+    ; L < r12 <= MAX_PROMPT_TOKENS, so L never exceeds the prompt buffer.
+    mov     rdi, rbx
+    mov     rsi, [rbp + CTX_BUF_PROMPT]
+    mov     rdx, r13
+    xor     ecx, ecx                    ; raw mode handled above
+    mov     r8d, [rel opt_think]
+    xor     r9d, r9d
+    cmp     byte [rel g_sys_prompt_buf], 0
+    je      .trunc_rb_call
+    lea     r9, [rel g_sys_prompt_buf]
+.trunc_rb_call:
+    call    tok_build_chat_prompt_sys
     mov     r12, rax
+    test    r12, r12
+    jz      .done
+    cmp     r12, r13
+    jbe     .prompt_len_ok
+    mov     r12, r13
 .prompt_len_ok:
 
     ; Optional PROMPT_TOKENS output for automated exact verification
@@ -781,6 +899,13 @@ run_inference:
     mov     dword [rsp], 0              ; last_tok_unfed = 0
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
+    ; Defensive clamp at the point of use: n_gen indexes CTX_BUF_GEN
+    ; (MAX_GEN_TOKENS entries, followed directly by the K cache)
+    mov     eax, MAX_GEN_TOKENS
+    cmp     rbx, rax
+    jbe     .max_tok_ok
+    mov     rbx, rax
+.max_tok_ok:
 .decode_lp:
     cmp     r15, rbx
     jae     .decode_done
@@ -1518,6 +1643,12 @@ parse_cmdline:
     jz      .chk_ctx
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
+    ; Clamp to MAX_GEN_TOKENS: CTX_BUF_GEN holds only MAX_GEN_TOKENS entries
+    mov     ecx, MAX_GEN_TOKENS
+    cmp     rax, rcx
+    jbe     .max_tok_ok
+    mov     rax, rcx
+.max_tok_ok:
     mov     [rel opt_max_tok], rax
     jmp     .tok_lp
 
@@ -1710,7 +1841,9 @@ msg_sys_cur:    db "[chat] system: ", 0
 msg_sys_none:   db "(none)", 0
 msg_sys_set:    db "[chat] system prompt set (ctx=0/", 0
 msg_sys_cleared: db "[chat] system prompt cleared (ctx=0/", 0
+msg_sys_trunc:  db "[WARN] system prompt too long; truncated to 16383 bytes", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_prompt_trunc: db "[WARN] prompt longer than context window; input truncated to fit", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_mode_temp:  db "[mode] temp=", 0
@@ -1785,6 +1918,8 @@ msg_err_mod:    db "[FATAL] No .asmbin model found (pass -initrd, model_addr=, o
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+msg_err_hdr:    db "[FATAL] invalid .asmbin model: ", 0
+msg_err_unmapped: db "[FATAL] Model lies above the identity-mapped range (4 GiB without CPU flag pdpe1gb, 512 GiB max); expose pdpe1gb to the VM (e.g. -cpu host or +pdpe1gb)", 10, 0
 
 ; ============================================================================
 ; Kernel State (.bss)
@@ -1826,7 +1961,7 @@ cpu_brand_raw:    resb 64
 g_cpu_brand:      resb 64
 g_cmdline_buf:    resb CMDLINE_BUF_SIZE
 opt_prompt_buf:   resb CMDLINE_BUF_SIZE
-g_sys_prompt_buf: resb 1024
+g_sys_prompt_buf: resb SYS_PROMPT_BUF_SIZE
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE

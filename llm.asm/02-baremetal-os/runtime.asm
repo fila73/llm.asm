@@ -15,6 +15,7 @@ default rel
 %include "os_constants.inc"
 
 extern _kernel_end
+extern g_map_limit
 extern console_write
 extern timer_ns
 
@@ -108,7 +109,7 @@ mem_init:
     ; Preserve [0xF0000000, 0x100000000) PCI/APIC MMIO hole:
     ; - Regions starting < 0xF0000000 are clamped to [min_floor, 0xF0000000)
     ; - Regions starting in [0xF0000000, 0x100000000) are skipped
-    ; - Regions starting >= 0x100000000 are accepted up to 0x8000000000 (512 GiB)
+    ; - Regions starting >= 0x100000000 are accepted up to g_map_limit (4 GiB without pdpe1gb, else 512 GiB)
     mov     rax, 0xF0000000
     cmp     r8, rax
     jae     .chk_above_4g
@@ -126,7 +127,7 @@ mem_init:
     mov     rax, 0x100000000
     cmp     r8, rax
     jb      .mmap_next
-    mov     rax, 0x8000000000           ; 512 GiB
+    mov     rax, [rel g_map_limit]      ; identity-map end (4 GiB w/o pdpe1gb, else 512 GiB)
     cmp     r9, rax
     jbe     .consider_it
     mov     r9, rax
@@ -162,7 +163,7 @@ mem_init:
     cmp     rbp, r8
     jbe     .mmap_done
     mov     r9, rbp
-    mov     rax, 0x8000000000           ; 512 GiB
+    mov     rax, [rel g_map_limit]      ; identity-map end (4 GiB w/o pdpe1gb, else 512 GiB)
     cmp     r9, rax
     jbe     .fb_high
     mov     r9, rax

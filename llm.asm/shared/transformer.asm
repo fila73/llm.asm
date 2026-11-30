@@ -63,6 +63,7 @@ section .text
 
 global g_ctx
 global model_init
+global g_model_err
 global model_free
 global model_reset_state
 global transformer_forward
@@ -128,8 +129,9 @@ model_init:
 %endif
 
     ; Verify header magic and version (v1, v2, v3, or v4)
+    lea     rdi, [rel hc_msg_magic]
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
-    jne     .err_bad_hdr
+    jne     .err_hdr_msg
     mov     eax, [r15 + HDR_VERSION]
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
@@ -138,7 +140,7 @@ model_init:
     cmp     eax, ASMBIN_VERSION_V3
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V4
-    jne     .err_bad_hdr
+    jne     .err_hdr_msg
 .ver_ok:
     mov     [rbx + CTX_VERSION], rax
     mov     edx, [r15 + HDR_FLAGS]
@@ -164,6 +166,169 @@ model_init:
 
     mov     [rbx + CTX_MMAP_BASE], r15
     mov     [rbx + CTX_MMAP_SIZE], r14
+
+    ; ---- Header sanity checks: every count/size/offset used below must be sane.
+    ; On failure rdi = message, stored in g_model_err for the caller to print.
+    ; Uses only rax, rcx, rdx, rsi, rdi, r8, r9.
+    ; r9 = usable size S: header file_size if set (must not exceed mapped size)
+    mov     r9, r14
+    mov     rax, [r15 + HDR_FILE_SIZE]
+    test    rax, rax
+    jz      .hc_size_ok
+    lea     rdi, [rel hc_msg_size]
+    cmp     rax, r14
+    ja      .err_hdr_msg
+    mov     r9, rax
+.hc_size_ok:
+    ; dims / counts that size buffers or loops must be non-zero
+    lea     rdi, [rel hc_msg_zero]
+    lea     rsi, [rel hc_nz_fields]
+    xor     ecx, ecx
+.hc_nz_lp:
+    movzx   eax, byte [rsi + rcx]
+    cmp     dword [r15 + rax], 0
+    je      .err_hdr_msg
+    inc     ecx
+    cmp     ecx, HC_NZ_COUNT
+    jb      .hc_nz_lp
+    ; GQA: n_kv_heads <= n_heads and divides it
+    lea     rdi, [rel hc_msg_heads]
+    mov     eax, [r15 + HDR_N_HEADS]
+    mov     ecx, [r15 + HDR_N_KV_HEADS]
+    cmp     ecx, eax
+    ja      .err_hdr_msg
+    xor     edx, edx
+    div     ecx                         ; ecx != 0 (checked above)
+    test    edx, edx
+    jnz     .err_hdr_msg
+    ; merge hash table size is fixed at compile time by HT_SHIFT
+    lea     rdi, [rel hc_msg_ht]
+    cmp     dword [r15 + HDR_HT_MASK], HT_MASK_EXPECT
+    jne     .err_hdr_msg
+%if FAST_Q8
+    ; activation K dims must fit the int8 quantization buffers
+    lea     rdi, [rel hc_msg_kdim]
+    cmp     dword [r15 + HDR_DIM], MODEL_MAX_K
+    ja      .err_hdr_msg
+    cmp     dword [r15 + HDR_HIDDEN_DIM], MODEL_MAX_K
+    ja      .err_hdr_msg
+    mov     eax, [r15 + HDR_N_HEADS]
+    mov     ecx, [r15 + HDR_HEAD_DIM]
+    imul    rax, rcx
+    cmp     rax, MODEL_MAX_K
+    ja      .err_hdr_msg
+%endif
+    ; section offsets: non-zero and inside the file
+    lea     rdi, [rel hc_msg_off]
+    lea     rsi, [rel hc_off_fields]
+    xor     ecx, ecx
+.hc_off_lp:
+    movzx   eax, byte [rsi + rcx]
+    mov     rax, [r15 + rax]
+    test    rax, rax
+    jz      .err_hdr_msg
+    cmp     rax, r9
+    jae     .err_hdr_msg
+    inc     ecx
+    cmp     ecx, HC_OFF_COUNT
+    jb      .hc_off_lp
+    ; off_layers + n_layers * layer_stride <= S (stride is 0 for v4)
+    mov     eax, [r15 + HDR_N_LAYERS]
+    mul     qword [r15 + HDR_LAYER_STRIDE]
+    jc      .err_hdr_msg                ; product overflowed 64 bits
+    add     rax, [r15 + HDR_OFF_LAYERS]
+    jc      .err_hdr_msg
+    cmp     rax, r9
+    ja      .err_hdr_msg
+    ; tokenizer sub-header: 4 offsets relative to off_tokenizer, inside the file
+    lea     rdi, [rel hc_msg_tok]
+    mov     r8, [r15 + HDR_OFF_TOKENIZER]  ; < S
+    lea     rax, [r8 + 32]
+    cmp     rax, r9
+    ja      .err_hdr_msg
+    xor     ecx, ecx
+.hc_tok_lp:
+    lea     rax, [r15 + r8]
+    mov     rax, [rax + rcx*8]
+    cmp     rax, r9
+    jae     .err_hdr_msg
+    add     rax, r8                     ; both < S, no overflow
+    cmp     rax, r9
+    jae     .err_hdr_msg
+    inc     ecx
+    cmp     ecx, 4
+    jb      .hc_tok_lp
+    ; whole merge hash table inside the file
+    mov     rax, [r15 + r8 + TOKH_OFF_HT]
+    add     rax, r8
+    add     rax, 16 * (HT_MASK_EXPECT + 1)
+    cmp     rax, r9
+    ja      .err_hdr_msg
+    ; token offsets table (vocab + 1 uint32) inside the file
+    mov     rax, [r15 + r8 + TOKH_OFF_OFFSETS]
+    add     rax, r8
+    mov     ecx, [r15 + HDR_VOCAB_SIZE]
+    lea     rax, [rax + rcx*4 + 4]
+    cmp     rax, r9
+    ja      .err_hdr_msg
+    ; v3+: top_k <= n_experts, untied LM head offset inside the file
+    cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V3
+    jb      .hc_done
+    lea     rdi, [rel hc_msg_moe]
+    mov     eax, [r15 + HDR_TOP_K]
+    cmp     eax, [r15 + HDR_N_EXPERTS]
+    ja      .err_hdr_msg
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_TIED_EMB
+    jnz     .hc_v3_lmh_ok
+    lea     rdi, [rel hc_msg_off]
+    mov     rax, [r15 + HDR_OFF_LM_HEAD]
+    test    rax, rax
+    jz      .err_hdr_msg
+    cmp     rax, r9
+    jae     .err_hdr_msg
+.hc_v3_lmh_ok:
+    ; v4: rotary_dim <= head_dim, layer offset/type tables and entries inside the file
+    cmp     dword [r15 + HDR_VERSION], ASMBIN_VERSION_V4
+    jb      .hc_done
+    lea     rdi, [rel hc_msg_v4]
+    mov     eax, [r15 + HDR_ROTARY_DIM]
+    cmp     eax, [r15 + HDR_HEAD_DIM]
+    ja      .err_hdr_msg
+%if FAST_Q8
+    mov     eax, [r15 + HDR_LIN_N_V_HEADS]
+    mov     ecx, [r15 + HDR_LIN_V_HEAD_DIM]
+    imul    rax, rcx
+    cmp     rax, MODEL_MAX_K
+    ja      .err_hdr_msg
+    cmp     dword [r15 + HDR_SHARED_HID_DIM], MODEL_MAX_K
+    ja      .err_hdr_msg
+%endif
+    mov     ecx, [r15 + HDR_N_LAYERS]
+    mov     rax, [r15 + HDR_OFF_LAYER_TYPES]
+    cmp     rax, r9
+    jae     .err_hdr_msg
+    add     rax, rcx                    ; + n_layers bytes
+    cmp     rax, r9
+    ja      .err_hdr_msg
+    mov     r8, [r15 + HDR_OFF_LAYER_OFFSETS]
+    cmp     r8, r9
+    jae     .err_hdr_msg
+    lea     rax, [r8 + rcx*8]           ; + n_layers qwords
+    cmp     rax, r9
+    ja      .err_hdr_msg
+    add     r8, r15                     ; r8 = &layer_offsets[0]
+    xor     edx, edx
+.hc_lofs_lp:
+    cmp     rdx, rcx
+    jae     .hc_done
+    mov     rax, [r8 + rdx*8]
+    test    rax, rax
+    jz      .err_hdr_msg
+    cmp     rax, r9
+    jae     .err_hdr_msg
+    inc     rdx
+    jmp     .hc_lofs_lp
+.hc_done:
 
     ; Load scalar dimensions from header
     mov     eax, [r15 + HDR_DIM]
@@ -522,6 +687,7 @@ model_init:
 
     ; Prompt & gen token buffers
     ALLOC_BUF CTX_BUF_PROMPT, MAX_PROMPT_TOKENS * 4
+    ; Callers MUST clamp their generation count to MAX_GEN_TOKENS (the K cache follows)
     ALLOC_BUF CTX_BUF_GEN,    MAX_GEN_TOKENS * 4
 
     ; KV-cache: each is n_full_attn * max_seq * kv_dim * (2 if KV_FP16 else 4) bytes
@@ -656,6 +822,8 @@ model_init:
     call    sys_munmap
     mov     rax, -4
     jmp     .ret
+.err_hdr_msg:
+    mov     [rel g_model_err], rdi
 .err_bad_hdr:
     mov     rdi, r15
     mov     rsi, r14
@@ -2308,6 +2476,25 @@ section .rodata
 align 4
 t_one: dd 1.0
 
+; .asmbin header sanity checks (model_init)
+hc_nz_fields:  db HDR_DIM, HDR_HIDDEN_DIM, HDR_N_LAYERS, HDR_N_HEADS
+               db HDR_N_KV_HEADS, HDR_HEAD_DIM, HDR_VOCAB_SIZE, HDR_MAX_SEQ_LEN
+HC_NZ_COUNT equ 8
+hc_off_fields: db HDR_OFF_TOKENIZER, HDR_OFF_EMBED, HDR_OFF_LAYERS, HDR_OFF_FINAL_NORM
+HC_OFF_COUNT equ 4
+hc_msg_magic:  db "bad .asmbin magic or unsupported version", 0
+hc_msg_size:   db "header file_size larger than the loaded file (truncated?)", 0
+hc_msg_zero:   db "zero dim/layers/heads/head_dim/vocab/max_seq in header", 0
+hc_msg_heads:  db "n_kv_heads must divide n_heads", 0
+hc_msg_ht:     db "tokenizer hash table size does not match this build (HT_SHIFT)", 0
+hc_msg_kdim:   db "model dimension exceeds MODEL_MAX_K (16384)", 0
+hc_msg_off:    db "section offset/size outside the file", 0
+hc_msg_tok:    db "tokenizer section offsets outside the file", 0
+hc_msg_moe:    db "top_k larger than n_experts", 0
+hc_msg_v4:     db "bad v4 metadata (rotary_dim, linear-attn dims or layer tables)", 0
+
 section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
+alignb 8
+g_model_err: resq 1                     ; const char* reason for last model_init header failure
