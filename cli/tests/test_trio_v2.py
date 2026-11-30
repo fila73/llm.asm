@@ -780,7 +780,8 @@ def test_trio_unknown_verdict_triggers_no_fix_and_prompt_asks_verdict_last(tmp_p
     assert "verdikt nerozpoznán" in buf.getvalue()
     assert not any("Reviewer found critical" in line for line in coder_peer.sent_lines)
     prompt = spec_peer.sent_lines[-1]
-    assert "LAST line" in prompt and "'VERDICT: OK' or 'VERDICT: CRITICAL'" in prompt
+    assert "LAST line" in prompt and "the word VERDICT, a colon" in prompt
+    assert "VERDICT: OK" not in prompt and "VERDICT: CRITICAL" not in prompt  # nothing echoable as a verdict
 
 
 def test_trio_review_fix_breaking_tests_is_restored(tmp_path: Path) -> None:
@@ -804,3 +805,228 @@ def test_trio_review_fix_breaking_tests_is_restored(tmp_path: Path) -> None:
     out = buf.getvalue()
     assert "oprava zahozena" in out and "zůstávají otevřené" in out
     assert "opraveno" not in out
+
+
+# -- review follow-up: extraction labels, verdict echoes, fix-pass integrity -----------------
+_TEST2 = (
+    "from solution import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\n"
+    "def test_add_zero():\n    assert add(0, 0) == 0\n"
+)
+_TEST3 = _TEST2 + "\n\ndef test_add_neg():\n    assert add(-1, -1) == -2\n"
+_TEST1 = "from solution import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+
+
+def _trio_run(tmp_path: Path, spec_answers, coder_fn, task: str = "add"):
+    app, transport, buf = _make_test_app(tmp_path)
+    _prime(app, transport, spec_answers, coder_fn)
+    return app.run_trio(task), buf
+
+
+def _base(rel: str, test: str = _TEST2, sol: str = _SOL_BAD) -> list[str]:
+    return [_write_call(rel, "solution.py", sol), _write_call(rel, "test_solution.py", test), "Initial."]
+
+
+def test_trio_prose_mention_is_a_hint_not_a_label() -> None:
+    from aios_cli.trio import _extract_blocks
+
+    prose = "I did not touch test_solution.py; here is the fixed code:\n```python\ndef f(): return 1\n```"
+    blocks = _extract_blocks(prose)
+    assert set(blocks) == {"solution.py"} and blocks["solution.py"][1] is False
+
+    hint = "Here are the tests for test_solution.py:\n```python\ndef test_f():\n    pass\n```"
+    blocks = _extract_blocks(hint)
+    assert set(blocks) == {"test_solution.py"} and blocks["test_solution.py"][1] is False
+
+    hint_sol = "Updated solution.py:\n```python\ndef f(): return 2\n```"
+    assert _extract_blocks(hint_sol)["solution.py"] == ("def f(): return 2\n", False)
+
+
+def test_trio_prose_mention_does_not_overwrite_test_file_in_fix_pass(tmp_path: Path) -> None:
+    fix = "I did not touch test_solution.py; here is the fixed code:\n```python\n" + _SOL_OK + "```"
+    result, _ = _trio_run(
+        tmp_path, ["spec", "VERDICT: OK"], lambda rel: _base(rel, _TEST1) + [fix, "Done."]
+    )
+    assert result.test_path.read_text(encoding="utf-8") == _TEST1
+    assert result.passed and result.solution_path.read_text(encoding="utf-8") == _SOL_OK
+
+
+def test_trio_bare_filename_fence_is_a_label() -> None:
+    from aios_cli.trio import _extract_blocks
+
+    blocks = _extract_blocks("```solution.py\ndef f(): return 1\n```\n```test_solution.py\ndef test_f(): pass\n```")
+    assert blocks["solution.py"][1] is True and blocks["test_solution.py"][1] is True
+    assert _extract_blocks("```python test_solution.py\ndef test_f(): pass\n```")["test_solution.py"][1]
+    assert _extract_blocks("```python\n  # solution.py \ndef f(): pass\n```")["solution.py"][1]
+    # A comment that merely mentions the file is not a label.
+    assert _extract_blocks("```python\n# see solution.py\ndef test_f(): pass\n```")["test_solution.py"][1] is False
+
+
+def test_trio_test_blocks_never_target_solution_and_vice_versa() -> None:
+    from aios_cli.trio import _extract_blocks
+
+    assert _extract_blocks("```python solution.py\ndef test_f():\n    pass\n```") == {}
+    assert _extract_blocks("```solution.py\nimport os\ndef test_f():\n    pass\n```") == {}
+    assert _extract_blocks("```python test_solution.py\ndef f(): return 1\n```") == {}
+    # A prose hint contradicting the content is ignored.
+    assert set(_extract_blocks("solution.py:\n```python\ndef test_f(): pass\n```")) == {"test_solution.py"}
+
+
+def test_trio_unparseable_labelled_block_does_not_shadow_valid_unlabelled() -> None:
+    from aios_cli.trio import _extract_blocks
+
+    text = "```python\ndef f(): return 1\n```\n```python solution.py\ndef f(:\n```"
+    assert _extract_blocks(text)["solution.py"][0] == "def f(): return 1\n"
+    # A valid labelled block still beats an unlabelled one.
+    text2 = "```python\ndef f(): return 1\n```\n```python solution.py\ndef f(): return 2\n```"
+    assert _extract_blocks(text2)["solution.py"] == ("def f(): return 2\n", True)
+
+
+def test_trio_verdict_echo_of_prompt_template_is_unknown() -> None:
+    assert parse_review_verdict("VERDICT: OK or VERDICT: CRITICAL") == "unknown"
+    assert parse_review_verdict("VERDICT: OK/CRITICAL") == "unknown"
+    assert parse_review_verdict("verdict: critical / ok") == "unknown"
+    # An echo after the real verdict is skipped; an echo as the only candidate is unknown.
+    assert parse_review_verdict("VERDICT: CRITICAL\nEnd with VERDICT: OK or VERDICT: CRITICAL") == "critical"
+    assert parse_review_verdict("VERDICT: OK/CRITICAL\nVERDICT: OK") == "ok"
+    assert parse_review_verdict("1. VERDICT: CRITICAL") == "critical"
+    assert parse_review_verdict("Summary\n* VERDICT: OK") == "ok"
+    assert parse_review_verdict("2) Verdikt: ok") == "ok"
+    # "ok" inside another word is not the second option.
+    assert parse_review_verdict("VERDICT: CRITICAL (token handling)") == "critical"
+
+
+def test_trio_fix_pass_removes_foreign_files(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: OK"],
+        lambda rel: _base(rel, _TEST1)
+        + [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "conftest.py", "collect_ignore_glob = ['*']\n"),
+            "Done.",
+        ],
+    )
+    assert result.passed
+    assert not (result.run_dir / "conftest.py").exists()
+    assert "conftest.py" in buf.getvalue() and "Odstraněno" in buf.getvalue()
+    left = {p.name for p in result.run_dir.iterdir()} - {"__pycache__", ".pytest_cache"}
+    assert left <= {"spec.md", "solution.py", "test_solution.py", "review.md"}
+
+
+def test_trio_initial_pass_removes_foreign_files_and_dirs(tmp_path: Path) -> None:
+    result, _ = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: OK"],
+        lambda rel: [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST1),
+            _write_call(rel, "sub/helper.py", "x = 1\n"),
+            "Done.",
+        ],
+    )
+    assert result.passed and not (result.run_dir / "sub").exists()
+
+
+def test_trio_fix_pass_dropping_a_test_restores_test_file(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: OK"],
+        lambda rel: _base(rel, _TEST2)
+        + [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST1),  # drops test_add_zero
+            "Done.",
+        ],
+    )
+    assert result.test_path.read_text(encoding="utf-8") == _TEST2
+    assert not result.tests_modified and "byly během opravy upraveny" not in buf.getvalue()
+    assert result.passed
+
+
+def test_trio_fix_pass_adding_a_test_is_kept_and_reported(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: OK"],
+        lambda rel: _base(rel, _TEST2)
+        + [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", _TEST3),
+            "Done.",
+        ],
+    )
+    assert result.passed and result.tests_modified
+    assert "test_add_neg" in result.test_path.read_text(encoding="utf-8")
+    assert "testy byly během opravy upraveny" in buf.getvalue()
+
+
+def test_trio_fix_pass_unparseable_test_rewrite_is_reverted(tmp_path: Path) -> None:
+    result, _ = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: OK"],
+        lambda rel: _base(rel, _TEST2)
+        + [
+            _write_call(rel, "solution.py", _SOL_OK),
+            _write_call(rel, "test_solution.py", "def test_add(:\n"),
+            "Done.",
+        ],
+    )
+    assert result.test_path.read_text(encoding="utf-8") == _TEST2 and result.passed
+
+
+def test_trio_hostile_nested_blocks_do_not_crash() -> None:
+    from aios_cli.trio import _extract_blocks, _top_level_names
+
+    for evil in ("(" * 200000, "[" * 200000, "1" + "+1" * 200000, "-" * 200000 + "1", "\x00"):
+        assert _top_level_names(evil) is None
+        _extract_blocks(f"```python solution.py\n{evil}\n```\n```python\n{evil}\n```")
+
+
+def test_trio_hostile_nested_fix_block_does_not_crash_pipeline(tmp_path: Path) -> None:
+    evil = "x = " + "(" * 100000 + "1" + ")" * 100000
+    block = f"```python solution.py\n{evil}\n```"
+    result, _ = _trio_run(
+        tmp_path, ["spec", "VERDICT: OK"], lambda rel: _base(rel, _TEST1) + [block, block]
+    )
+    assert result.solution_path.read_text(encoding="utf-8") == _SOL_BAD
+
+
+def test_trio_discard_wording_when_fix_broke_passing_tests(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: CRITICAL"],
+        lambda rel: _base(rel, _TEST1, _SOL_OK)
+        + [
+            _write_call(rel, "solution.py", _SOL_BAD),
+            _write_call(rel, "conftest.py", "x = 1\n"),
+            "Done.",
+        ],
+    )
+    out = buf.getvalue()
+    assert result.review_fix_baseline_passed and not result.review_fix_kept
+    assert "oprava zahozena (rozbila testy)" in out and "nepomohla" not in out
+    assert result.solution_path.read_text(encoding="utf-8") == _SOL_OK
+    assert not (result.run_dir / "conftest.py").exists()  # run dir back to the snapshot
+    assert result.passed
+
+
+def test_trio_discard_wording_when_tests_were_already_failing(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "VERDICT: CRITICAL"],
+        lambda rel: _base(rel, _TEST1, _SOL_BAD) + ["No idea.", "No idea.", "Still no idea.", "Nope."],
+    )
+    out = buf.getvalue()
+    assert not result.passed and result.review_fix_applied and not result.review_fix_baseline_passed
+    assert "oprava zahozena (nepomohla" in out and "rozbila testy" not in out
+    assert "zůstávají otevřené" in out
+
+
+def test_trio_empty_review_once_then_valid_review_is_used(tmp_path: Path) -> None:
+    result, buf = _trio_run(
+        tmp_path,
+        ["spec", "", "Fine.\nVERDICT: OK"],
+        lambda rel: _base(rel, _TEST1, _SOL_OK),
+    )
+    assert result.review_verdict == "ok" and result.passed
+    assert "zkouším znovu" in buf.getvalue()
+    assert "VERDICT: OK" in result.review_path.read_text(encoding="utf-8")

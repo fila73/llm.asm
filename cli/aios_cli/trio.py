@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,42 +32,72 @@ CODER_TOOL_STEPS = 3
 SOLUTION_NAME = "solution.py"
 TEST_NAME = "test_solution.py"
 
-_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)([^\n`]*)\r?\n(.*?)(?:```|\Z)", re.DOTALL)
+_PY_LANGS = {"", "python", "py", "python3"}
+_FENCE_RE = re.compile(r"```([^\n`]*)\r?\n(.*?)(?:```|\Z)", re.DOTALL)
 _FILE_LABEL_RE = re.compile(r"(?<![\w])(test_solution|solution)\.py")
-_VERDICT_RE = re.compile(r"^[\s>#-]*verdi(?:ct|kt)\s*[:=-]\s*(critical|ok)\b", re.IGNORECASE | re.MULTILINE)
+_BARE_NAME_RE = re.compile(r"(test_solution|solution)\.py")
+_FIRST_LINE_LABEL_RE = re.compile(r"\s*#\s*(test_solution|solution)\.py\s*")
+_HAS_TEST_RE = re.compile(r"\bdef\s+test_")
+_VERDICT_RE = re.compile(
+    r"^[\s>#-]*(?:\d+[.)]\s*)?verdi(?:ct|kt)\s*[:=-]\s*(?P<rest>.*)$", re.IGNORECASE | re.MULTILINE
+)
+_VERDICT_WORD_RE = re.compile(r"(critical|ok)\b", re.IGNORECASE)
+_BOTH_WORDS_RES = (re.compile(r"\bcritical\b", re.IGNORECASE), re.compile(r"\bok\b", re.IGNORECASE))
 _MD_EMPHASIS_RE = re.compile(r"[*_`]")
+_PIPELINE_FILES = {"spec.md", SOLUTION_NAME, TEST_NAME, "review.md"}
+
+
+def _safe_parse(source: str) -> ast.Module | None:
+    """`ast.parse` for untrusted text; None when it does not parse (including hostile nesting)."""
+    try:
+        return ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
 
 
 def _extract_blocks(text: str) -> dict[str, tuple[str, bool]]:
-    """Map `solution.py` / `test_solution.py` to `(code, explicitly_labelled)` from fenced blocks."""
+    """Map `solution.py` / `test_solution.py` to `(code, explicitly_labelled)` from fenced blocks.
+
+    Labelled = filename in the fence info string (also a bare ```solution.py fence) or a first-line
+    comment that is exactly the filename. A filename in the prose before the fence is only a hint.
+    """
     files: dict[str, tuple[str, bool]] = {}
     prev_end = 0
     for match in _FENCE_RE.finditer(text):
-        lang = match.group(1).lower()
-        info = match.group(2)
-        code = match.group(3).rstrip("\n") + "\n"
+        tokens = match.group(1).split()
+        code = match.group(2).rstrip("\n") + "\n"
         preceding = text[prev_end : match.start()][-200:]
         prev_end = match.end()
-        if lang not in {"", "python", "py", "python3"}:
+        first = tokens[0] if tokens else ""
+        bare = _BARE_NAME_RE.fullmatch(first)
+        if first.lower() not in _PY_LANGS and not bare:
             continue
         if not code.strip():
             continue
 
-        first_line = code.lstrip().splitlines()[0] if code.strip() else ""
-        label = _FILE_LABEL_RE.search(info)
-        if label is None and first_line.lstrip().startswith("#"):
-            label = _FILE_LABEL_RE.search(first_line)
-        if label is None:
-            labels = list(_FILE_LABEL_RE.finditer(preceding))
-            label = labels[-1] if labels else None
-        if label is not None:
-            name, labelled = f"{label.group(1)}.py", True
-        elif "def test_" in code:
-            name, labelled = TEST_NAME, False
+        has_tests = bool(_HAS_TEST_RE.search(code))
+        explicit = bare or _FILE_LABEL_RE.search(" ".join(tokens[1:]))
+        if explicit is None:
+            explicit = _FIRST_LINE_LABEL_RE.fullmatch(code.lstrip().splitlines()[0])
+        if explicit is not None:
+            name, labelled = f"{explicit.group(1)}.py", True
+            if (name == TEST_NAME) != has_tests:
+                continue  # tests never go to solution.py; test_solution.py never gets test-less code
         else:
-            name, labelled = SOLUTION_NAME, False
-        # First block per name wins, except that an explicitly labelled block beats an unlabelled one.
-        if name not in files or (labelled and not files[name][1]):
+            labelled = False
+            hints = list(_FILE_LABEL_RE.finditer(preceding))
+            hint = f"{hints[-1].group(1)}.py" if hints else None
+            if hint is not None and (hint == TEST_NAME) == has_tests:
+                name = hint
+            else:
+                name = TEST_NAME if has_tests else SOLUTION_NAME
+        # First block per name wins; a labelled block beats an unlabelled one, but only if it parses,
+        # and a parseable block replaces an unparseable one.
+        old = files.get(name)
+        valid = _safe_parse(code) is not None
+        if old is None:
+            files[name] = (code, labelled)
+        elif valid and (_safe_parse(old[0]) is None or (labelled and not old[1])):
             files[name] = (code, labelled)
     return files
 
@@ -78,14 +109,25 @@ def extract_python_files_from_response(text: str) -> dict[str, str]:
 
 def _top_level_names(source: str) -> set[str] | None:
     """Top-level function/class names of `source`, or None when it does not parse."""
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    tree = _safe_parse(source)
+    if tree is None:
         return None
     return {
         node.name
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+
+def _test_function_names(source: str) -> set[str] | None:
+    """Top-level `test_*` function names of `source`, or None when it does not parse."""
+    tree = _safe_parse(source)
+    if tree is None:
+        return None
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
     }
 
 
@@ -101,9 +143,18 @@ def _fallback_may_write(existing: str | None, code: str, labelled: bool) -> bool
 
 
 def parse_review_verdict(review_text: str) -> str:
-    """Return `critical`, `ok` or `unknown` from the LAST explicit `VERDICT:`/`VERDIKT:` line."""
-    verdicts = _VERDICT_RE.findall(_MD_EMPHASIS_RE.sub("", review_text))
-    return verdicts[-1].lower() if verdicts else "unknown"
+    """Return `critical`, `ok` or `unknown` from the LAST unambiguous `VERDICT:`/`VERDIKT:` line.
+
+    A line naming both OK and CRITICAL (an echoed prompt template) is not a verdict and is skipped.
+    """
+    for m in reversed(list(_VERDICT_RE.finditer(_MD_EMPHASIS_RE.sub("", review_text)))):
+        rest = m.group("rest")
+        if all(r.search(rest) for r in _BOTH_WORDS_RES):
+            continue
+        word = _VERDICT_WORD_RE.match(rest.strip())
+        if word:
+            return word.group(1).lower()
+    return "unknown"
 
 
 def review_has_critical_issues(review_text: str) -> bool:
@@ -145,6 +196,8 @@ class TrioRunResult:
     review_verdict: str = "unknown"  # critical | ok | unknown | not_performed
     review_fix_applied: bool = False
     review_fix_kept: bool = False  # fix passed pytest (not re-reviewed); False = discarded
+    review_fix_baseline_passed: bool = False  # pytest state right before the review fix pass
+    tests_modified: bool = False  # test_solution.py changed (kept) during a fix pass
     errors: list[str] = field(default_factory=list)
 
 
@@ -172,10 +225,42 @@ class TrioPipeline:
     def _snapshot(self, *paths: Path) -> list[str | None]:
         return [p.read_text(encoding="utf-8") if p.is_file() else None for p in paths]
 
+    def _clean_run_dir(self, run_dir: Path) -> None:
+        """Delete everything in the run dir that is not one of the pipeline's own artefacts."""
+        removed: list[str] = []
+        for entry in sorted(run_dir.iterdir()):
+            if entry.name in _PIPELINE_FILES:
+                continue
+            is_dir = entry.is_dir() and not entry.is_symlink()
+            try:
+                if is_dir:
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError:
+                continue
+            if entry.name not in {"__pycache__", ".pytest_cache"}:
+                removed.append(entry.name + ("/" if is_dir else ""))
+        if removed:
+            self.app.console.print(f"[dim]Odstraněno z běhu (cizí soubory): {', '.join(removed)}[/dim]")
+
+    def _restore_files(self, run_dir: Path, paths: tuple[Path, ...], contents: list[str | None]) -> None:
+        for path, content in zip(paths, contents):
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(content, encoding="utf-8", newline="\n")
+        self._clean_run_dir(run_dir)
+
     def _ask_coder(
         self, prompt: str, run_dir: Path, solution: Path, test: Path, *, protect_test: bool = False
-    ) -> None:
-        """Send a prompt to 253 with the bounded scratch tool loop; fall back to fenced blocks."""
+    ) -> bool:
+        """Send a prompt to 253 with the bounded scratch tool loop; fall back to fenced blocks.
+
+        Always removes foreign files afterwards. In a fix pass (`protect_test`) a changed test file is
+        kept only if it parses and keeps every old top-level `test_*` function. Returns True when a
+        test-file change was kept.
+        """
         before = self._snapshot(solution, test)
         res = self.app.query_peer_vm(
             CODER_VMID,
@@ -198,6 +283,21 @@ class TrioPipeline:
             if _fallback_may_write(new, code, labelled):
                 path.write_text(code, encoding="utf-8", newline="\n")
                 self.app.console.print(f"[dim]📄 {file_link_markup(path)} (záloha z bloku kódu)[/dim]")
+        self._clean_run_dir(run_dir)
+        if not protect_test:
+            return False
+        old_test, new_test = before[1], self._snapshot(test)[0]
+        if new_test == old_test:
+            return False
+        old_names = _test_function_names(old_test) if old_test is not None else set()
+        new_names = _test_function_names(new_test) if new_test is not None else None
+        if new_names is not None and old_names is not None and old_names <= new_names:
+            return True
+        self._restore_files(run_dir, (test,), [old_test])
+        self.app.console.print(
+            "[yellow]Oprava měnila testy (ubraly se testy nebo nejsou platné), vracím původní test.[/yellow]"
+        )
+        return False
 
     def _run_pytest(self, run_dir: Path) -> tuple[bool, str]:
         res = self.app.tool_executor.run_pytest(str(run_dir))
@@ -281,7 +381,8 @@ class TrioPipeline:
             )
             fix_head = f"pytest FAILED in {rel}. Fix {SOLUTION_NAME} (read_file/write_file). Output tail: "
             fix_prompt = _fit_prompt(fix_head, result.pytest_output, budget, keep_end=True)
-            self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path, protect_test=True)
+            if self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path, protect_test=True):
+                result.tests_modified = True
             result.passed, result.pytest_output = self._run_pytest(run_dir)
 
         # Step 4: review by 254 (+ max 1 fix pass if critical)
@@ -299,18 +400,26 @@ class TrioPipeline:
             fix_passes += 1
             result.review_fix_applied = True
             app.console.print("[yellow]Review našlo kritické chyby, jedna oprava na 253[/yellow]")
-            snapshot = self._snapshot(result.solution_path, result.test_path)
+            files = (result.solution_path, result.test_path)
+            snapshot = self._snapshot(*files)
+            result.review_fix_baseline_passed = result.passed
             fix_head = f"Reviewer found critical bugs in {rel}/{SOLUTION_NAME}. Fix via write_file. Review: "
             fix_prompt = _fit_prompt(fix_head, review, budget)
-            self._ask_coder(fix_prompt, run_dir, result.solution_path, result.test_path, protect_test=True)
+            test_changed = self._ask_coder(
+                fix_prompt, run_dir, result.solution_path, result.test_path, protect_test=True
+            )
             result.passed, result.pytest_output = self._run_pytest(run_dir)
             if result.passed:
                 result.review_fix_kept = True
+                result.tests_modified = result.tests_modified or test_changed
             else:
-                for path, content in zip((result.solution_path, result.test_path), snapshot):
-                    if content is not None:
-                        path.write_text(content, encoding="utf-8", newline="\n")
-                app.console.print("[yellow]Oprava po review rozbila testy, vracím původní soubory.[/yellow]")
+                self._restore_files(run_dir, files, snapshot)
+                if result.review_fix_baseline_passed:
+                    app.console.print("[yellow]Oprava po review rozbila testy, vracím původní soubory.[/yellow]")
+                else:
+                    app.console.print(
+                        "[yellow]Oprava po review nepomohla (testy stále selhávají), vracím původní soubory.[/yellow]"
+                    )
                 result.passed, result.pytest_output = self._run_pytest(run_dir)
 
         self._finish(result)
@@ -322,7 +431,8 @@ class TrioPipeline:
         status = "PASSED" if result.passed else "FAILED"
         head = (
             "Critical code review. Give your reasoning and the bugs first; the LAST line of your reply "
-            "must be exactly 'VERDICT: OK' or 'VERDICT: CRITICAL'. "
+            "must be the word VERDICT, a colon, then a single word: OK when there are no critical defects, "
+            "CRITICAL otherwise. "
         )
         summary = f"pytest {status}: {self._last_line(result.pytest_output)[:100]} "
         room = max(0, self.prompt_budget - len((head + summary).encode("utf-8")) - 40)
@@ -364,10 +474,17 @@ class TrioPipeline:
                 con.print(
                     "Review: kritické chyby, oprava prošla testy, ale nebyla znovu zkontrolována reviewem"
                 )
-            else:
+            elif result.review_fix_baseline_passed:
                 con.print(
                     "Review: kritické chyby, oprava zahozena (rozbila testy), kritické chyby zůstávají otevřené"
                 )
+            else:
+                con.print(
+                    "Review: kritické chyby, oprava zahozena (nepomohla, testy stále selhávají), "
+                    "kritické chyby zůstávají otevřené"
+                )
+        if result.tests_modified:
+            con.print("[yellow]Pozor: testy byly během opravy upraveny (test_solution.py)[/yellow]")
         for path in (result.spec_path, result.solution_path, result.test_path, result.review_path):
             if path.is_file():
                 con.print(f"📄 {file_link_markup(path, path.name)}")
