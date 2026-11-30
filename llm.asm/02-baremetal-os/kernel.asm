@@ -781,6 +781,13 @@ run_inference:
     mov     dword [rsp], 0              ; last_tok_unfed = 0
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
+    ; Defensive clamp at the point of use: n_gen indexes CTX_BUF_GEN
+    ; (MAX_GEN_TOKENS entries, followed directly by the K cache)
+    mov     eax, MAX_GEN_TOKENS
+    cmp     rbx, rax
+    jbe     .max_tok_ok
+    mov     rbx, rax
+.max_tok_ok:
 .decode_lp:
     cmp     r15, rbx
     jae     .decode_done
@@ -1518,6 +1525,12 @@ parse_cmdline:
     jz      .chk_ctx
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
+    ; Clamp to MAX_GEN_TOKENS: CTX_BUF_GEN holds only MAX_GEN_TOKENS entries
+    mov     ecx, MAX_GEN_TOKENS
+    cmp     rax, rcx
+    jbe     .max_tok_ok
+    mov     rax, rcx
+.max_tok_ok:
     mov     [rel opt_max_tok], rax
     jmp     .tok_lp
 

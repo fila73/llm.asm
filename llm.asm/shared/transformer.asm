@@ -522,6 +522,7 @@ model_init:
 
     ; Prompt & gen token buffers
     ALLOC_BUF CTX_BUF_PROMPT, MAX_PROMPT_TOKENS * 4
+    ; Callers MUST clamp their generation count to MAX_GEN_TOKENS (the K cache follows)
     ALLOC_BUF CTX_BUF_GEN,    MAX_GEN_TOKENS * 4
 
     ; KV-cache: each is n_full_attn * max_seq * kv_dim * (2 if KV_FP16 else 4) bytes
