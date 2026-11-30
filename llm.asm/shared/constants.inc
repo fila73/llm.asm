@@ -127,7 +127,7 @@
 ; --- Limits ---
 %define MAX_THREADS         64
 %define WORKER_STACK_SIZE   65536
-%define MAX_PROMPT_TOKENS   8192
+%define MAX_PROMPT_TOKENS   20480
 %define MAX_GEN_TOKENS      8192
 
 ; --- Thread Pool Job Types ---
