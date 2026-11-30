@@ -170,8 +170,9 @@ kernel_main:
     mov     r13, [rel g_cmd_model_addr]
     test    r13, r13
     jz      .try_nvdimm_model
-    lea     rcx, [r13 + 4096]           ; header page must be identity-mapped
-    cmp     rcx, [rel g_map_limit]      ; (4 GiB without pdpe1gb, else 512 GiB)
+    mov     rcx, [rel g_map_limit]      ; header page must be identity-mapped
+    sub     rcx, 4096                   ; (limit: 4 GiB without pdpe1gb, else 512 GiB)
+    cmp     r13, rcx                    ; no add on r13, so no wrap
     ja      .err_unmapped
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
@@ -196,8 +197,9 @@ kernel_main:
     test    rax, rax
     jz      .err_no_module
     mov     r13, rax
-    lea     rcx, [r13 + 4096]           ; header page must be identity-mapped
-    cmp     rcx, [rel g_map_limit]      ; (4 GiB without pdpe1gb, else 512 GiB)
+    mov     rcx, [rel g_map_limit]      ; header page must be identity-mapped
+    sub     rcx, 4096                   ; (limit: 4 GiB without pdpe1gb, else 512 GiB)
+    cmp     r13, rcx                    ; no add on r13, so no wrap
     ja      .err_unmapped
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic

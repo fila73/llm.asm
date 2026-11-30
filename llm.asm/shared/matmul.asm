@@ -53,6 +53,11 @@ default rel
 %endif
 
 %define Q8_MAX_K 16384
+%ifdef MODEL_MAX_K
+%if MODEL_MAX_K != Q8_MAX_K
+%error MODEL_MAX_K (constants.inc) must equal Q8_MAX_K
+%endif
+%endif
 
 section .text
 
