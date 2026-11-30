@@ -1068,3 +1068,62 @@ def test_relay_script_roundtrip_16kib_with_echo_server() -> None:
     assert bytes(received) == payload.encode("utf-8") + b"\r\n"
     answer, _ = clean_serial_output(res.stdout.decode("utf-8"), payload)
     assert answer == "ok answer"
+
+
+def test_relay_script_prompt_seen_during_echo_drain_does_not_wait_for_idle_timeout() -> None:
+    """The prompt may arrive while the send loop drains echo; the socket stays open afterwards."""
+    import base64
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from aios_cli.transport import _build_remote_relay_script
+
+    payload = "hello"
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    done = threading.Event()
+
+    def serve() -> None:
+        conn, _ = srv.accept()
+        received = bytearray()
+        while not received.endswith(b"\r\n"):
+            data = conn.recv(64)
+            if not data:
+                return
+            received.extend(data)
+            if received.endswith(b"\r\n"):
+                conn.sendall(data + b"ok\nasm-llm> ")  # echo + answer + prompt in one burst
+            else:
+                conn.sendall(data)
+        done.wait(timeout=30)  # keep the socket OPEN: only the prompt can end the relay
+        conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    script = _build_remote_relay_script(
+        252, base64.b64encode(payload.encode("utf-8")).decode("ascii"), timeout=8.0, max_total_timeout=60.0
+    )
+    script = script.replace("socket.AF_UNIX", "socket.AF_INET").replace(
+        "sock.connect(sock_path)", f"sock.connect(('127.0.0.1', {port}))"
+    )
+    # Make the race deterministic: after sending, give the server time to answer so the
+    # prompt is already readable when the send loop drains echo.
+    script = script.replace(
+        "sent += min(CHUNK, len(data) - sent)", "sent += min(CHUNK, len(data) - sent); time.sleep(0.5)", 1
+    )
+    assert "time.sleep(0.5)" in script
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run([sys.executable, "-u", "-"], input=script.encode("utf-8"), capture_output=True, timeout=60)
+    finally:
+        done.set()
+        srv.close()
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")
+    assert elapsed < 6, f"relay waited {elapsed:.1f}s (idle timeout) instead of seeing the prompt"
+    assert b"asm-llm> " in res.stdout
