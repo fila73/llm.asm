@@ -366,6 +366,7 @@ class AiosReplApp:
         self.auto_approve = auto_approve
         self.session_approved: set[str] = set()
         self._active_confirm_fn = None
+        self._trio_active = False
         self.max_tool_steps = max_tool_steps
         self.workflow_mode = workflow_mode
         self.max_retries = max(1, max_retries)
@@ -568,6 +569,7 @@ class AiosReplApp:
             elif (
                 call.name == "run_pytest"
                 and not self._tool_is_approved(call.name)
+                and not self._trio_pytest_preapproved(call)
                 and not self._confirm_tool_call(call, confirm_tool_fn=self._active_confirm_fn)
             ):
                 tr = ToolResult(name=call.name, ok=False, output="Denied by user")
@@ -816,11 +818,38 @@ class AiosReplApp:
     def _tool_is_approved(self, name: str) -> bool:
         return self.auto_approve or name in self.session_approved
 
+    def _trio_pytest_preapproved(self, call: ToolCall) -> bool:
+        """`/trio` and `--trio` are user-invoked: run_pytest inside scratch needs no prompt."""
+        if not self._trio_active or call.name != "run_pytest":
+            return False
+        try:
+            raw = call.arguments.get("path", ".")
+            target = self.tool_executor.pytest_target(raw if isinstance(raw, str) else ".")
+            return target.is_relative_to(self.tool_executor.scratch_root)
+        except (OSError, ValueError):
+            return False
+
+    def _confirm_label(self, call: ToolCall) -> str:
+        """Name shown in the confirmation prompt; for run_pytest includes the real target."""
+        if call.name == "run_pytest":
+            try:
+                raw = call.arguments.get("path", ".")
+                target = self.tool_executor.pytest_target(raw if isinstance(raw, str) else ".")
+                return f"{call.name} [cíl: {target}]"
+            except (OSError, ValueError):
+                pass
+        return call.name
+
     def _confirm_tool_call(self, call: ToolCall, confirm_tool_fn=None) -> bool:
         if confirm_tool_fn is not None:
             answer = str(confirm_tool_fn(call))
         else:
-            answer = input(f"Spustit {call.name}? [y/N/a = vždy pro {call.name}]: ")
+            try:
+                answer = input(
+                    f"Spustit {self._confirm_label(call)}? [y/N/a = vždy pro {call.name}]: "
+                )
+            except EOFError:
+                return False  # no stdin (--once, pipes): treat as "no"
         choice = answer.strip().lower()
         if choice in {"a", "always"}:
             self.session_approved.add(call.name)
@@ -1221,6 +1250,18 @@ class AiosReplApp:
         """Execute up to `self.max_tool_steps` tool calls emitted by the model."""
         attempt_tools: list[tuple[ToolCall, ToolResult]] = []
         self._active_confirm_fn = confirm_tool_fn
+        try:
+            return self._run_tool_loop_inner(result, ans_txt, confirm_tool_fn, attempt_tools)
+        finally:
+            self._active_confirm_fn = None
+
+    def _run_tool_loop_inner(
+        self,
+        result: TurnResult,
+        ans_txt: str,
+        confirm_tool_fn,
+        attempt_tools: list[tuple[ToolCall, ToolResult]],
+    ) -> tuple[TurnResult, str, list[tuple[ToolCall, ToolResult]]]:
         allowed = self._allowed_tool_names()
         tool_calls = parse_tool_calls(ans_txt, allowed_names=allowed)
         steps = 0
@@ -1254,7 +1295,6 @@ class AiosReplApp:
                 history_prompt=followup_prompt,
             )
             tool_calls = parse_tool_calls(ans_txt, allowed_names=allowed)
-        self._active_confirm_fn = None
         return result, ans_txt, attempt_tools
 
     def _run_llm_sanity_check(
@@ -1795,7 +1835,13 @@ class AiosReplApp:
 
     def run_trio(self, task: str) -> TrioRunResult:
         """Run the deterministic spec -> code -> pytest -> review pipeline for `task`."""
-        return TrioPipeline(self).run(task)
+        # Both `/trio` and `--trio` (run_trio_once) enter here: user-invoked, never prompt.
+        previous = self._trio_active
+        self._trio_active = True
+        try:
+            return TrioPipeline(self).run(task)
+        finally:
+            self._trio_active = previous
 
     def run_trio_once(self, task: str) -> int:
         """Non-interactive `--trio`: return 0 when the final pytest passed, else 1."""

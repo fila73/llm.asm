@@ -629,3 +629,238 @@ def test_print_tool_result_strips_control_characters_but_model_text_unchanged(tm
     assert "\x1b" not in printed and "\x07" not in printed
     assert "a[31mred[0mb" in printed
     assert "\x1b" in res.output
+
+
+# ---- security follow-ups: junctions, bounded runs, ReDoS, caps, UNC, trio --------------
+
+import os
+import subprocess
+import sys
+
+_BS = chr(92)
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS junction")
+def test_search_text_does_not_follow_junctions_out_of_workspace(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("TOP_SECRET needle\n", encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "ok.txt").write_text("needle here\n", encoding="utf-8")
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(work / "jn"), str(outside)], capture_output=True
+    )
+    if made.returncode != 0 or not (work / "jn").exists():
+        pytest.skip("cannot create junction")
+    ex = ToolExecutor(cwd=work, max_result_bytes=4000)
+    res = ex.execute(_call("search_text", path=".", pattern="needle"))
+    assert res.ok is True
+    assert "TOP_SECRET" not in res.output
+    assert "jn/" not in res.output
+    assert "files=1]" in res.output
+
+
+def test_run_bounded_returns_despite_orphaned_grandchild_holding_stdout(tmp_path: Path) -> None:
+    pid_file = tmp_path / "sleeper.pid"
+    inter = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+    )
+    child = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {inter!r}]).wait()\n"
+        "time.sleep(60)\n"
+    )
+    t0 = time.monotonic()
+    code, _out, _err, timed_out = tools_mod.run_bounded(
+        [sys.executable, "-c", child], cwd=tmp_path, timeout=2
+    )
+    elapsed = time.monotonic() - t0
+    assert timed_out is True
+    assert elapsed < 10
+    if os.name == "nt" and pid_file.exists():
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while _pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert not _pid_alive(pid)
+
+
+def test_run_bounded_caps_output_and_marks_truncation(tmp_path: Path) -> None:
+    code, out, _err, timed_out = tools_mod.run_bounded(
+        [sys.executable, "-c", "import sys; sys.stdout.write('x' * 3000000 + 'END')"],
+        cwd=tmp_path,
+        timeout=20,
+    )
+    assert timed_out is False and code == 0
+    assert out.endswith("END")
+    assert "zkrácen" in out
+    assert len(out) < 1024 * 1024 + 100
+
+
+def test_search_text_regex_redos_is_bounded(tmp_path: Path) -> None:
+    (tmp_path / "evil.txt").write_text("a" * 40 + "b\n", encoding="utf-8")
+    ex = ToolExecutor(cwd=tmp_path)
+    ex.search_seconds = 1.0
+    t0 = time.monotonic()
+    res = ex.execute(_call("search_text", path="evil.txt", pattern="(a+)+$"))
+    assert time.monotonic() - t0 < 10
+    assert res.ok is False
+    assert "hledání překročilo časový limit" in res.output
+
+
+def test_search_text_single_file_reads_only_capped_bytes(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(tools_mod, "_MAX_SEARCH_FILE_BYTES", 100)
+    (tmp_path / "big.txt").write_text("x" * 100 + "\nneedle\n", encoding="utf-8")
+    res = ToolExecutor(cwd=tmp_path).execute(_call("search_text", path="big.txt", pattern="needle"))
+    assert res.ok is True
+    assert "matches=0" in res.output
+    assert "neúplné" in res.output
+
+
+def test_read_file_single_huge_line_is_capped(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(tools_mod, "_MAX_READ_BYTES", 1000)
+    (tmp_path / "one.txt").write_text("y" * 50000, encoding="utf-8")
+    res = ToolExecutor(cwd=tmp_path, max_result_bytes=5000).execute(_call("read_file", path="one.txt"))
+    assert res.ok is True
+    assert res.truncated is True
+    assert "truncated>1000" in res.output
+    assert "y" * 1001 not in res.output
+
+
+def test_ask_vm_attachment_is_read_with_cap(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(tools_mod, "_MAX_READ_BYTES", 50)
+    (tmp_path / "big.txt").write_text("z" * 5000, encoding="utf-8")
+    seen: list[str] = []
+    ex = ToolExecutor(cwd=tmp_path, peer_query_fn=lambda t, p: seen.append(p) or "ok")
+    res = ex.execute(_call("ask_vm", target="coder", prompt="hi", files=["big.txt"]))
+    assert res.ok is True
+    assert "z" * 51 not in seen[0]
+
+
+@pytest.mark.parametrize("form", ["backslash", "slash", "device", "dot", "nul"])
+def test_unc_device_and_nul_paths_are_refused_without_touching_fs(tmp_path: Path, monkeypatch, form: str) -> None:
+    raw = {
+        "backslash": _BS * 2 + "attacker-host" + _BS + "share" + _BS + "x.txt",
+        "slash": "//attacker-host/share/x.txt",
+        "device": _BS * 2 + "?" + _BS + "C:" + _BS + "Windows" + _BS + "win.ini",
+        "dot": _BS * 2 + "." + _BS + "PhysicalDrive0",
+        "nul": "a" + chr(0) + "b.txt",
+    }[form]
+
+    def boom(self, *a, **k):  # any resolve() would mean the filesystem was touched
+        raise AssertionError("resolve() called")
+
+    monkeypatch.setattr(Path, "resolve", boom)
+    ex = ToolExecutor.__new__(ToolExecutor)
+    ex.cwd = tmp_path
+    ex.scratch_root = tmp_path / "scratch"
+    ex.max_result_bytes = 760
+    ex.peer_query_fn = None
+    ex.max_peer_prompt_bytes = 1000
+    ex.pytest_timeout = 5
+    ex.search_seconds = 1.0
+    for name in ("read_file", "write_file", "list_dir", "search_text", "run_pytest"):
+        args = {"path": raw, "content": "x", "pattern": "p"}
+        call = _call(name, **args)
+        ex.needs_confirmation(call)  # must not raise
+        res = ex.execute(call)
+        assert res.ok is False
+        if form != "nul":
+            assert "síťové a device cesty nejsou povoleny" in res.output
+    assert ex.is_in_workspace(raw) is False
+    assert ex.is_in_scratch(raw) is False
+
+
+def test_pytest_target_shows_resolved_path_and_confirm_label(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "test_ok.py").write_text("def test_ok():\n    assert 1\n", encoding="utf-8")
+    app, _t, _b = _make_test_app(tmp_path)
+    assert app.tool_executor.pytest_target("test_ok.py") == (scratch / "test_ok.py").resolve()
+    label = app._confirm_label(_call("run_pytest", path="test_ok.py"))
+    assert str((scratch / "test_ok.py").resolve()) in label
+
+
+def test_trio_active_peer_loop_runs_pytest_in_scratch_without_prompt(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "test_ok.py").write_text("def test_ok():\n    assert 1\n", encoding="utf-8")
+    call = '<tool_call>{"name":"run_pytest","arguments":{}}</tool_call>'
+
+    app, _t, peer, _ = _peer_app(tmp_path)
+
+    def must_not_ask(_c):
+        raise AssertionError("confirmation must not be requested under /trio")
+
+    app._active_confirm_fn = must_not_ask
+    app._trio_active = True
+    peer.canned_responses = [call, "final"]
+    app._tool_peer_query("coder", "run tests")
+    assert "[run_pytest ok]" in peer.sent_lines[-1]
+
+    # outside trio the same call still asks (and "n" denies)
+    app2, _t2, peer2, _ = _peer_app(tmp_path)
+    asked: list[str] = []
+    app2._active_confirm_fn = lambda c: asked.append(c.name) or "n"
+    peer2.canned_responses = [call, "final"]
+    app2._tool_peer_query("coder", "run tests")
+    assert asked == ["run_pytest"]
+    assert "Denied by user" in peer2.sent_lines[-1]
+
+
+def test_run_trio_sets_flag_only_for_the_pipeline(tmp_path: Path, monkeypatch) -> None:
+    import aios_cli.app as app_mod
+
+    app, _t, _b = _make_test_app(tmp_path)
+    seen: list[bool] = []
+
+    class FakePipeline:
+        def __init__(self, a) -> None:
+            self.a = a
+
+        def run(self, task):
+            seen.append(self.a._trio_active)
+            raise RuntimeError("stop")
+
+    monkeypatch.setattr(app_mod, "TrioPipeline", FakePipeline)
+    assert app.run_trio_once("task") == 1
+    assert seen == [True]
+    assert app._trio_active is False
+
+
+def test_confirm_tool_call_treats_eof_on_stdin_as_no(tmp_path: Path, monkeypatch) -> None:
+    app, _t, _b = _make_test_app(tmp_path)
+
+    def eof(_prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    assert app._confirm_tool_call(_call("run_pytest")) is False
+
+
+def test_tool_loop_resets_active_confirm_fn_even_on_error(tmp_path: Path, monkeypatch) -> None:
+    app, _t, _b = _make_test_app(tmp_path)
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(app, "_run_tool_loop_inner", boom)
+    with pytest.raises(RuntimeError):
+        app._run_tool_loop(None, "", confirm_tool_fn=lambda c: "y")
+    assert app._active_confirm_fn is None

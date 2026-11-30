@@ -134,7 +134,95 @@ _MAX_SEARCH_FILES: int = 5000
 _MAX_SEARCH_SECONDS: float = 5.0
 _MAX_READ_BYTES: int = _MAX_SEARCH_FILE_BYTES
 _PYTEST_TIMEOUT_S: int = 15
+_SEARCH_WORKER_GRACE_S: float = 2.0
 _POST_KILL_GRACE_S: float = 2.0
+
+
+_OUTPUT_CAP_BYTES: int = 1024 * 1024
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+def _create_kill_job() -> Any:
+    """Create a Windows Job Object that kills its processes when closed (None on failure)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in (
+                "ReadOps", "WriteOps", "OtherOps", "ReadBytes", "WriteBytes", "OtherBytes")]
+
+        class _ExtLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _ExtLimit()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _job_call(name: str, job: Any, *extra: Any) -> bool:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = getattr(k32, name)
+        fn.argtypes = [wintypes.HANDLE] + [type(e) if not isinstance(e, int) else wintypes.HANDLE
+                                           for e in extra]
+        if name == "TerminateJobObject":
+            fn.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        return bool(fn(job, *extra))
+    except Exception:
+        return False
+
+
+def _job_assign(job: Any, proc: subprocess.Popen) -> bool:
+    return _job_call("AssignProcessToJobObject", job, int(proc._handle))  # type: ignore[attr-defined]
+
+
+def _job_terminate(job: Any) -> None:
+    _job_call("TerminateJobObject", job, 1)
+
+
+def _job_close(job: Any) -> None:
+    _job_call("CloseHandle", job)
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> None:
@@ -159,6 +247,22 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         pass
 
 
+def _read_tail(fh: Any, cap: int) -> str:
+    """Read at most `cap` trailing bytes of temp file `fh` as text; mark truncation."""
+    try:
+        fh.flush()
+        size = fh.seek(0, os.SEEK_END)
+        start = max(0, size - cap)
+        fh.seek(start)
+        data = fh.read(cap)
+    except Exception:
+        return ""
+    text = data.decode("utf-8", errors="replace")
+    if start > 0:
+        text = "[... výstup zkrácen ...]\n" + text
+    return text
+
+
 def run_bounded(
     argv: list[str],
     *,
@@ -168,46 +272,60 @@ def run_bounded(
 ) -> tuple[int | None, str, str, bool]:
     """Run `argv` with a hard deadline; return (returncode, stdout, stderr, timed_out).
 
-    On timeout the whole process tree is killed and a second bounded `communicate`
-    ensures a surviving grandchild holding the pipes cannot hang the caller.
+    Output goes to temporary files (never pipes), so descendants that inherit the
+    handles cannot block the caller. On timeout the whole tree is killed (Job Object
+    on Windows, process group elsewhere). Output is capped to the last 1 MiB each.
     """
+    import tempfile
+
     kwargs: dict[str, Any] = {}
     if os.name != "nt":
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        shell=False,
-        **kwargs,
-    )
+    job = _create_kill_job()
+    out_f = tempfile.TemporaryFile()
+    err_f = tempfile.TemporaryFile()
+    timed_out = False
     try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out or "", err or "", False
-    except subprocess.TimeoutExpired:
-        pass
-    except BaseException:
-        _kill_process_tree(proc)
-        raise
-    _kill_process_tree(proc)
-    try:
-        out, err = proc.communicate(timeout=_POST_KILL_GRACE_S)
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        err = exc.stderr if isinstance(exc.stderr, str) else ""
-        for pipe in (proc.stdout, proc.stderr):
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=err_f,
+            shell=False,
+            **kwargs,
+        )
+        in_job = bool(job) and _job_assign(job, proc)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except BaseException:
+            if in_job:
+                _job_terminate(job)
+            _kill_process_tree(proc)
+            raise
+        if timed_out:
+            if in_job:
+                _job_terminate(job)
+            else:
+                _kill_process_tree(proc)
             try:
-                if pipe is not None:
-                    pipe.close()
+                proc.wait(timeout=_POST_KILL_GRACE_S)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc)
+        out = _read_tail(out_f, _OUTPUT_CAP_BYTES)
+        err = _read_tail(err_f, _OUTPUT_CAP_BYTES)
+        return proc.returncode, out, err, timed_out
+    finally:
+        if job:
+            _job_close(job)  # KILL_ON_JOB_CLOSE reaps any surviving descendants
+        for fh in (out_f, err_f):
+            try:
+                fh.close()
             except Exception:
                 pass
-    return proc.returncode, out or "", err or "", True
 
 
 def build_tool_primer(include_coop: bool = True) -> str:
@@ -431,6 +549,49 @@ def _coerce_optional_int(value: Any) -> int | None:
     return int(value)
 
 
+class PathRefused(ValueError):
+    """Raised for paths the tools must never touch (UNC/device paths, NUL)."""
+
+
+_NET_PATH_MSG = "síťové a device cesty nejsou povoleny"
+
+
+def _check_raw_path(raw: str) -> None:
+    """Reject UNC/device/NUL paths on the raw string, without any filesystem access."""
+    s = raw.strip()
+    if "\x00" in s:
+        raise PathRefused("cesta obsahuje znak NUL")
+    n = s.replace("/", "\\")
+    if n.startswith("\\\\"):
+        raise PathRefused(_NET_PATH_MSG)
+
+
+def _refuse_paths(fn: Callable[..., "ToolResult"]) -> Callable[..., "ToolResult"]:
+    """Turn `PathRefused` from a tool method into an error `ToolResult`."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self: "ToolExecutor", *args: Any, **kwargs: Any) -> "ToolResult":
+        try:
+            return fn(self, *args, **kwargs)
+        except PathRefused as exc:
+            return ToolResult(name=fn.__name__, ok=False, output=str(exc))
+
+    return wrapper
+
+
+def _read_capped_text(path: Path, cap: int | None = None) -> tuple[str, bool, int]:
+    """Read at most `cap` bytes of `path`; return (text, capped, bytes_read)."""
+    cap = _MAX_READ_BYTES if cap is None else cap
+    with path.open("rb") as fh:
+        data = fh.read(cap + 1)
+    capped = len(data) > cap
+    data = data[:cap]
+    text = data.decode("utf-8", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, capped, len(text.encode("utf-8"))
+
+
 class ToolExecutor:
     """Execute local filesystem, PowerShell, and peer-VM tools within a configurable `cwd`."""
 
@@ -456,12 +617,13 @@ class ToolExecutor:
         raw = str(path).strip() if path is not None else ""
         if not raw:
             return False
-        candidate = Path(raw)
-        if not candidate.is_absolute():
-            candidate = self.cwd / candidate
         try:
+            _check_raw_path(raw)
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = self.cwd / candidate
             resolved = candidate.resolve()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             return False
         return resolved.is_relative_to(self.cwd) or resolved.is_relative_to(self.scratch_root)
 
@@ -475,34 +637,56 @@ class ToolExecutor:
                 raw = "."
             if not isinstance(raw, str) or not raw.strip():
                 return False  # executor will report the missing path
+            if self._refused_path(raw):
+                return False  # executor refuses it without any prompt
             return not self.is_in_workspace(raw)
         if name == "write_file":
-            return not self.is_in_scratch(str(args.get("path", "") or ""))
+            raw_w = str(args.get("path", "") or "")
+            if self._refused_path(raw_w):
+                return False
+            return not self.is_in_scratch(raw_w)
         if name in {"run_pytest", "powershell"}:
             return True
         if name in {"ask_vm", "ask_coder"}:
             return False
         return True  # unknown tools: fail closed
 
+    @staticmethod
+    def _refused_path(raw: str) -> bool:
+        try:
+            _check_raw_path(raw)
+        except PathRefused:
+            return True
+        return False
+
     def is_in_scratch(self, path: str | Path) -> bool:
         """Return True iff `path` resolves strictly inside `self.scratch_root`."""
         raw = str(path).strip() if path is not None else ""
         if not raw:
             return False
-        candidate = Path(raw)
-        if not candidate.is_absolute():
-            candidate = self.cwd / candidate
-        return candidate.resolve().is_relative_to(self.scratch_root)
+        try:
+            _check_raw_path(raw)
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = self.cwd / candidate
+            return candidate.resolve().is_relative_to(self.scratch_root)
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def resolve_path(self, path: str) -> Path:
         """Resolve `path` relative to `self.cwd` if not absolute."""
         if not isinstance(path, str) or not path.strip():
             raise ValueError("Missing required 'path' argument")
+        _check_raw_path(path)
         candidate = Path(path.strip())
         if not candidate.is_absolute():
             candidate = self.cwd / candidate
-        return candidate.resolve()
+        try:
+            return candidate.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PathRefused(f"neplatná cesta: {exc}") from exc
 
+    @_refuse_paths
     def read_file(
         self,
         path: str,
@@ -514,19 +698,13 @@ class ToolExecutor:
         if not target.is_file():
             return ToolResult(name="read_file", ok=False, output=f"File not found: {target}")
 
-        lines: list[str] = []
-        chunks: list[str] = []
-        byte_size = 0
-        capped = False
-        with target.open("r", encoding="utf-8", errors="replace", newline=None) as fh:
-            for raw_line in fh:
-                byte_size += len(raw_line.encode("utf-8"))
-                if byte_size > _MAX_READ_BYTES:
-                    capped = True
-                    break
-                chunks.append(raw_line)
-                lines.append(raw_line.rstrip("\n"))
-        content = "".join(chunks)
+        try:
+            content, capped, byte_size = _read_capped_text(target)
+        except OSError as exc:
+            return ToolResult(name="read_file", ok=False, output=f"Error: {exc}")
+        lines = content.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
         start_idx = _coerce_optional_int(start_line)
         end_idx = _coerce_optional_int(end_line)
 
@@ -550,6 +728,7 @@ class ToolExecutor:
         out, truncated = truncate_utf8(payload, self.max_result_bytes)
         return ToolResult(name="read_file", ok=True, output=out, truncated=truncated or capped)
 
+    @_refuse_paths
     def write_file(
         self,
         path: str,
@@ -576,6 +755,7 @@ class ToolExecutor:
             output=f"Wrote {byte_count} bytes to {target}",
         )
 
+    @_refuse_paths
     def list_dir(self, path: str | None = ".") -> ToolResult:
         """List sorted directory entries (`name/` for dirs, `name (N B)` for files)."""
         dir_arg = path if isinstance(path, str) and path.strip() else "."
@@ -602,6 +782,7 @@ class ToolExecutor:
         out, truncated = truncate_utf8("\n".join(formatted), self.max_result_bytes)
         return ToolResult(name="list_dir", ok=True, output=out, truncated=truncated)
 
+    @_refuse_paths
     def search_text(self, path: str, pattern: str) -> ToolResult:
         """Count and preview lines matching `pattern` in a file or directory."""
         if not isinstance(pattern, str) or not pattern.strip():
@@ -616,81 +797,64 @@ class ToolExecutor:
                 output=f"Path not found: {target}",
             )
 
-        try:
-            rx = re.compile(pattern, re.IGNORECASE)
-        except re.error:
-            rx = re.compile(re.escape(pattern), re.IGNORECASE)
+        import tempfile
 
-        is_single_file = target.is_file()
-        started = time.monotonic()
-        stopped_early = ""
-        if is_single_file:
-            files = [target]
-        elif target.is_dir():
-            files = []
-            for root, dirs, names in os.walk(target):
-                dirs[:] = sorted(d for d in dirs if d not in _SEARCH_SKIP_DIRS)
-                for name in sorted(names, key=str.lower):
-                    entry = Path(root) / name
-                    if len(files) >= _MAX_SEARCH_FILES:
-                        stopped_early = f"limit {_MAX_SEARCH_FILES} souborů"
-                        break
-                    if time.monotonic() - started > self.search_seconds:
-                        stopped_early = f"časový limit {self.search_seconds:g}s"
-                        break
-                    try:
-                        if entry.is_symlink() or not entry.is_file():
-                            continue
-                        if entry.stat().st_size > _MAX_SEARCH_FILE_BYTES:
-                            continue
-                    except OSError:
-                        continue
-                    files.append(entry)
-                if stopped_early:
-                    break
-        else:
+        cfg = {
+            "target": str(target),
+            "pattern": pattern,
+            "max_files": _MAX_SEARCH_FILES,
+            "max_file_bytes": _MAX_SEARCH_FILE_BYTES,
+            "max_preview": _MAX_SEARCH_PREVIEW_LINES,
+            "seconds": self.search_seconds,
+            "skip_dirs": sorted(_SEARCH_SKIP_DIRS),
+        }
+        pkg_parent = Path(__file__).resolve().parent.parent
+        env = os.environ.copy()
+        old_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{old_pp}" if old_pp else str(pkg_parent)
+        fd, cfg_name = tempfile.mkstemp(prefix="aios_search_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+            returncode, stdout, stderr, timed_out = run_bounded(
+                [sys.executable, "-m", "aios_cli.search_worker", cfg_name],
+                cwd=pkg_parent,
+                env=env,
+                timeout=self.search_seconds + _SEARCH_WORKER_GRACE_S,
+            )
+        finally:
+            try:
+                os.unlink(cfg_name)
+            except OSError:
+                pass
+        if timed_out:
+            return ToolResult(
+                name="search_text",
+                ok=False,
+                output="hledání překročilo časový limit",
+            )
+        try:
+            data = json.loads(stdout)
+        except ValueError:
+            return ToolResult(
+                name="search_text",
+                ok=False,
+                output=f"hledání selhalo (exit {returncode}): {stderr.strip()[-200:]}",
+            )
+        if data.get("status") == "refused":
+            return ToolResult(name="search_text", ok=False, output="cesta je odkaz (symlink/junction)")
+        if data.get("status") != "ok":
             return ToolResult(
                 name="search_text",
                 ok=False,
                 output=f"Path not found: {target}",
             )
 
-        total_matches = 0
-        matched_lines = 0
-        matched_files = 0
-        previews: list[str] = []
-
-        for file_path in files:
-            if time.monotonic() - started > self.search_seconds:
-                stopped_early = stopped_early or f"časový limit {self.search_seconds:g}s"
-                break
-            try:
-                content = file_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            file_matched = False
-            rel_label = (
-                file_path.name
-                if is_single_file
-                else file_path.relative_to(target).as_posix()
-            )
-            for line_no, line in enumerate(content.splitlines(), start=1):
-                count = len(rx.findall(line))
-                if count > 0:
-                    total_matches += count
-                    matched_lines += 1
-                    file_matched = True
-                    if len(previews) < _MAX_SEARCH_PREVIEW_LINES:
-                        if is_single_file:
-                            previews.append(f"{line_no}: {line}")
-                        else:
-                            previews.append(f"{rel_label}: {line_no}: {line}")
-            if file_matched:
-                matched_files += 1
-
+        previews: list[str] = data["previews"]
+        stopped_early: str = data.get("stopped_early", "")
         header = (
             f"[search path={target.name} pattern={pattern!r} "
-            f"matches={total_matches} lines={matched_lines} files={matched_files}]"
+            f"matches={data['total']} lines={data['lines']} files={data['files']}]"
         )
         body = "\n".join(previews) if previews else "(no matches)"
         if stopped_early:
@@ -739,18 +903,23 @@ class ToolExecutor:
             truncated=truncated,
         )
 
-    def run_pytest(self, path: str | None = ".") -> ToolResult:
-        """Run pytest strictly inside `self.scratch_root`."""
+    def pytest_target(self, path: str | None = ".") -> Path:
+        """Return the path `run_pytest(path)` would actually run (raises PathRefused)."""
         raw = path.strip() if isinstance(path, str) else ""
         if not raw or raw == ".":
-            target = self.scratch_root
-        else:
-            candidate = Path(raw)
-            target = self.resolve_path(raw)
-            if not target.is_relative_to(self.scratch_root) and not candidate.is_absolute():
-                alt = (self.scratch_root / candidate).resolve()
-                if alt.is_relative_to(self.scratch_root) and alt.exists():
-                    target = alt
+            return self.scratch_root
+        candidate = Path(raw)
+        target = self.resolve_path(raw)
+        if not target.is_relative_to(self.scratch_root) and not candidate.is_absolute():
+            alt = (self.scratch_root / candidate).resolve()
+            if alt.is_relative_to(self.scratch_root) and alt.exists():
+                target = alt
+        return target
+
+    @_refuse_paths
+    def run_pytest(self, path: str | None = ".") -> ToolResult:
+        """Run pytest strictly inside `self.scratch_root`."""
+        target = self.pytest_target(path)
 
         if not target.is_relative_to(self.scratch_root):
             return ToolResult(
@@ -820,6 +989,7 @@ class ToolExecutor:
             return None, f"File not found: {spec}"
         return resolved, None
 
+    @_refuse_paths
     def ask_vm(
         self,
         target: str,
@@ -861,7 +1031,7 @@ class ToolExecutor:
                 display_path = f"scratch/{resolved.relative_to(self.scratch_root).as_posix()}"
             else:
                 display_path = resolved.name
-            content = resolved.read_text(encoding="utf-8", errors="replace")
+            content, _cap, _n = _read_capped_text(resolved)
             file_blocks.append(f"[file: {display_path}]\n{content}\n[/file]")
 
         clean_prompt = prompt.strip()
