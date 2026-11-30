@@ -959,3 +959,99 @@ def test_proxmox_controller_start_vm_timeout(monkeypatch: pytest.MonkeyPatch) ->
     assert cmd[-5:] == ["qm", "start", "253", "--timeout", "300"]
     assert timeout == 310.0
 
+
+
+# ---------------------------------------------------------------------------
+# Wave 2.2: 16 KiB serial line budget and chunked relay
+# ---------------------------------------------------------------------------
+
+
+def test_serial_max_bytes_is_16kib_and_prepare_serial_line_boundaries() -> None:
+    from aios_cli.transport import SERIAL_MAX_BYTES, prepare_serial_line
+
+    assert SERIAL_MAX_BYTES == 16383
+    exact = "a" * SERIAL_MAX_BYTES
+    line, _, truncated = prepare_serial_line(exact)
+    assert line == exact and truncated is False
+
+    line, _, truncated = prepare_serial_line(exact + "b")
+    assert truncated is True and len(line.encode("utf-8")) == SERIAL_MAX_BYTES
+
+    # 2-byte char straddling the limit: 16382 ASCII + "é" (2 B) -> cut before the char.
+    line, _, truncated = prepare_serial_line("a" * (SERIAL_MAX_BYTES - 1) + "é")
+    assert truncated is True
+    assert line == "a" * (SERIAL_MAX_BYTES - 1)
+
+    # 4-byte emoji straddling the limit.
+    line, _, truncated = prepare_serial_line("a" * (SERIAL_MAX_BYTES - 2) + "🚀")
+    assert truncated is True
+    assert line == "a" * (SERIAL_MAX_BYTES - 2)
+    line.encode("utf-8").decode("utf-8")
+
+
+def test_relay_script_sends_in_paced_chunks_and_keeps_deadline_invariants() -> None:
+    from aios_cli.transport import (
+        SERIAL_ECHO_WINDOW,
+        SERIAL_SEND_CHUNK,
+        _build_remote_relay_script,
+    )
+
+    assert SERIAL_SEND_CHUNK == 64
+    script = _build_remote_relay_script(252, "aGVsbG8=", timeout=120.0, max_total_timeout=1800.0)
+    compile(script, "<relay>", "exec")
+    assert "CHUNK = 64" in script
+    assert f"ECHO_WINDOW = {SERIAL_ECHO_WINDOW}" in script
+    assert "sock.sendall(data[sent:sent + CHUNK])" in script
+    assert "select.select([sock]" in script
+    assert "echo stalled" in script
+    assert "sock.sendall(payload" not in script
+    assert "idle_deadline = time.monotonic() + idle_timeout" in script
+    assert "total_deadline = now + max_total_timeout" in script
+    # Idle/total deadlines start only after the chunked send finished.
+    assert script.index("while sent < len(data)") < script.index("total_deadline = now")
+
+
+def test_relay_script_roundtrip_16kib_with_echo_server() -> None:
+    import base64
+    import socket
+    import subprocess
+    import sys
+    import threading
+
+    from aios_cli.transport import SERIAL_MAX_BYTES, _build_remote_relay_script, clean_serial_output
+
+    payload = ("Příliš žluťoučký kůň " * 2000).encode("utf-8")[:SERIAL_MAX_BYTES].decode("utf-8", "ignore")
+    # Python on Windows has no AF_UNIX: run the generated script against a loopback TCP echo server.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+    received = bytearray()
+
+    def serve() -> None:
+        conn, _ = srv.accept()
+        while not received.endswith(b"\r\n"):
+            data = conn.recv(64)
+            if not data:
+                return
+            received.extend(data)
+            conn.sendall(data)  # guest echoes every byte
+        conn.sendall(b"\nok answer\n[asm-llm-os] boot: x\nasm-llm> ")
+        conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    script = _build_remote_relay_script(
+        252, base64.b64encode(payload.encode("utf-8")).decode("ascii"), timeout=10.0, max_total_timeout=30.0
+    )
+    script = script.replace("socket.AF_UNIX", "socket.AF_INET").replace(
+        "sock.connect(sock_path)", f"sock.connect(('127.0.0.1', {port}))"
+    )
+    assert f"{port}" in script
+    res = subprocess.run([sys.executable, "-u", "-"], input=script.encode("utf-8"), capture_output=True, timeout=60)
+    t.join(timeout=5)
+    srv.close()
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")
+    assert bytes(received) == payload.encode("utf-8") + b"\r\n"
+    answer, _ = clean_serial_output(res.stdout.decode("utf-8"), payload)
+    assert answer == "ok answer"

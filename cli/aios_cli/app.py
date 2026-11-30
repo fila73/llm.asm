@@ -54,6 +54,7 @@ from .transport import (
     SerialTransport,
     TurnResult,
     TurnStats,
+    SERIAL_MAX_BYTES,
     prepare_serial_line,
 )
 from .vm_registry import (
@@ -603,7 +604,7 @@ class AiosReplApp:
             )
         if was_truncated:
             self.console.print(
-                "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+                f"[yellow]Varování: prompt překročil {SERIAL_MAX_BYTES} B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
             )
 
         result = self._stream_peer_line(peer_transport, vmid, prompt, line)
@@ -1278,7 +1279,7 @@ class AiosReplApp:
                 )
             if was_truncated:
                 self.console.print(
-                    "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+                    f"[yellow]Varování: prompt překročil {SERIAL_MAX_BYTES} B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
                 )
 
             self.last_prompt = prompt
@@ -1344,7 +1345,7 @@ class AiosReplApp:
                     )
                 if was_truncated:
                     self.console.print(
-                        "[yellow]Varování: prompt překročil 1023 B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
+                        f"[yellow]Varování: prompt překročil {SERIAL_MAX_BYTES} B limit a byl bezpečně zkrácen na hranici UTF-8 znaku.[/yellow]"
                     )
 
             result, ans_txt, _ = self._stream_turn(
@@ -1730,13 +1731,13 @@ class AiosReplApp:
             f" VM {self.transport.vmid}@{self.transport.host} | "
             f"ctx {self.ctx_used}/{self.ctx_max} | "
             f"{mode_think} | {mode_view} | {mode_tools} | {mode_wf} | "
-            f"{byte_len} B/1023 | {hint}"
+            f"{byte_len} B/{SERIAL_MAX_BYTES} | {hint}"
         )
         left_html = (
             f" <b>VM {html.escape(str(self.transport.vmid))}@{html.escape(self.transport.host)}</b> | "
             f"ctx {self.ctx_used}/{self.ctx_max} | "
             f"{mode_think} | {mode_view} | {mode_tools} | {mode_wf} | "
-            f"{byte_len} B/1023 | {html.escape(hint)}"
+            f"{byte_len} B/{SERIAL_MAX_BYTES} | {html.escape(hint)}"
         )
 
         cwd_str = str(self.tool_executor.cwd)

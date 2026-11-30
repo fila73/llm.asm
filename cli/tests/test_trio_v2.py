@@ -575,3 +575,53 @@ def test_trio_local_command_registered_and_usage(tmp_path: Path) -> None:
     app, transport, buf = _make_test_app(tmp_path)
     assert app.handle_input("/trio") is True
     assert "Použití: /trio" in buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Wave 2.2: 16 KiB prompt budgets
+# ---------------------------------------------------------------------------
+
+
+def test_trio_and_peer_budgets_derive_from_serial_max_bytes() -> None:
+    from aios_cli.tools import PEER_PROMPT_BYTES, ToolExecutor
+    from aios_cli.transport import SERIAL_MAX_BYTES
+    from aios_cli.trio import SERIAL_LINE_BYTES
+
+    assert SERIAL_LINE_BYTES == SERIAL_MAX_BYTES
+    assert 8000 < TRIO_PROMPT_BYTES < SERIAL_MAX_BYTES
+    assert 8000 < PEER_PROMPT_BYTES < SERIAL_MAX_BYTES
+    assert ToolExecutor().max_peer_prompt_bytes == PEER_PROMPT_BYTES
+
+
+def test_trio_review_prompt_contains_full_files_and_fits_budget(tmp_path: Path) -> None:
+    app, transport, _ = _make_test_app(tmp_path)
+    spec_peer, _coder = _prime(app, transport, ["spec", "VERDICT: OK"], lambda rel: [])
+    big_sol = "def f():\n    return 'č'\n" + "# pad\n" * 600  # ~3.6 KiB, over the old 850 B limit
+    big_tst = "from solution import f\n\n\ndef test_f():\n    assert f() == 'č'\n" + "# pad\n" * 600
+    from aios_cli.trio import TrioPipeline, TrioRunResult
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    result = TrioRunResult(
+        task="t",
+        run_dir=run_dir,
+        spec_path=run_dir / "spec.md",
+        solution_path=run_dir / "solution.py",
+        test_path=run_dir / "test_solution.py",
+        review_path=run_dir / "review.md",
+        passed=True,
+        pytest_output="1 passed in 0.01s",
+    )
+    result.solution_path.write_text(big_sol, encoding="utf-8")
+    result.test_path.write_text(big_tst, encoding="utf-8")
+    TrioPipeline(app)._review(result)
+    prompt = spec_peer.sent_lines[-1]
+    assert big_sol.replace("\n", " ").strip() in prompt
+    assert big_tst.replace("\n", " ").strip() in prompt
+    assert len(prompt.encode("utf-8")) <= TRIO_PROMPT_BYTES
+
+    # Oversized files are truncated so the prompt still fits the budget.
+    result.solution_path.write_text("x = 1\n" * 4000, encoding="utf-8")
+    result.test_path.write_text("y = 2\n" * 4000, encoding="utf-8")
+    TrioPipeline(app)._review(result)
+    assert len(spec_peer.sent_lines[-1].encode("utf-8")) <= TRIO_PROMPT_BYTES

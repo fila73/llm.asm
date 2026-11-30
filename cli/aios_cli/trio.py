@@ -10,14 +10,16 @@ from typing import TYPE_CHECKING
 from .markdown_view import split_think_and_answer
 from .scratch import file_link_markup
 from .tools import truncate_utf8
+from .transport import SERIAL_MAX_BYTES
 
 if TYPE_CHECKING:  # pragma: no cover
     from .app import AiosReplApp
 
 # Single place that bounds every prompt the pipeline sends to a peer VM.
-# Wave 2.2 switches this (and `SERIAL_LINE_BYTES`) to 16383 once the OS accepts 16 KiB lines.
-TRIO_PROMPT_BYTES = 850
-SERIAL_LINE_BYTES = 1023
+# Derived from the serial line limit; the headroom covers wrappers added by `query_peer_vm`.
+SERIAL_LINE_BYTES = SERIAL_MAX_BYTES
+TRIO_PROMPT_BYTES = SERIAL_LINE_BYTES - 1024
+TRIO_TASK_ECHO_BYTES = 2000  # task text repeated inside the coder prompt
 
 SPEC_VMID = 254
 CODER_VMID = 253
@@ -209,7 +211,7 @@ class TrioPipeline:
         # Step 2: code + tests by 253
         self._step(2, "kód a testy (253)")
         code_head = (
-            f"Task: {task[:200]} | Spec: "
+            f"Task: {truncate_utf8(task, TRIO_TASK_ECHO_BYTES)[0]} | Spec: "
         )
         code_tail = (
             f" | write_file {rel}/{SOLUTION_NAME} and {rel}/{TEST_NAME} "
@@ -262,7 +264,11 @@ class TrioPipeline:
         head = "Critical code review. Reply 'VERDICT: OK' or 'VERDICT: CRITICAL' first, then bugs. "
         summary = f"pytest {status}: {self._last_line(result.pytest_output)[:100]} "
         room = max(0, self.prompt_budget - len((head + summary).encode("utf-8")) - 40)
-        sol_fit, _ = truncate_utf8(sol, int(room * 0.55))
+        sol_len = len(sol.encode("utf-8"))
+        tst_len = len(tst.encode("utf-8"))
+        # Typical case: both files fit whole; otherwise solution gets up to 55% of the room.
+        sol_budget = sol_len if sol_len + tst_len <= room else int(room * 0.55)
+        sol_fit, _ = truncate_utf8(sol, sol_budget)
         tst_fit, _ = truncate_utf8(tst, room - len(sol_fit.encode("utf-8")))
         prompt = f"{head}{summary}[solution.py] {sol_fit} [test_solution.py] {tst_fit}"
         return self._ask_text(SPEC_VMID, prompt) or "VERDICT: OK (prázdná odpověď reviewera)"

@@ -256,7 +256,13 @@ def parse_stats_lines(text: str) -> TurnStats | None:
     return stats
 
 
-def prepare_serial_line(prompt: str, max_bytes: int = 1023) -> tuple[str, bool, bool]:
+SERIAL_MAX_BYTES = 16383  # OS LINE_BUF_SIZE 16384 minus the terminating NUL
+SERIAL_SEND_CHUNK = 64
+SERIAL_ECHO_WINDOW = 256
+SERIAL_ECHO_STALL = 10.0
+
+
+def prepare_serial_line(prompt: str, max_bytes: int = SERIAL_MAX_BYTES) -> tuple[str, bool, bool]:
     """Normalize a prompt into a single UTF-8 line capped at `max_bytes`.
 
     Replaces internal CR/LF sequences with a single space, strips other ASCII
@@ -378,16 +384,49 @@ while time.monotonic() < drain_deadline:
     except BlockingIOError:
         break
 
-sock.setblocking(True)
-sock.settimeout(idle_timeout)
-sock.sendall(payload + b"\\r\\n")
-
 buf = bytearray()
 prompt = b"asm-llm> "
+out = sys.stdout.buffer
+
+# Chunked, paced send: the guest echoes every byte, so write {SERIAL_SEND_CHUNK} B at a
+# time and drain the echo (kept in `buf`/stdout, it is stripped by the caller) so the
+# 16550 FIFO and the socket buffers never overrun. If more than {SERIAL_ECHO_WINDOW} B are
+# un-echoed, wait for echo progress; no progress for {SERIAL_ECHO_STALL}s -> abort.
+CHUNK = {SERIAL_SEND_CHUNK}
+ECHO_WINDOW = {SERIAL_ECHO_WINDOW}
+ECHO_STALL = {SERIAL_ECHO_STALL!r}
+data = payload + b"\\r\\n"
+sent = 0
+echoed = 0
+sock.setblocking(True)
+sock.settimeout(idle_timeout)
+last_progress = time.monotonic()
+while sent < len(data):
+    sock.sendall(data[sent:sent + CHUNK])
+    sent += min(CHUNK, len(data) - sent)
+    while True:
+        wait = 0.0 if sent - echoed <= ECHO_WINDOW else 0.2
+        r, _, _ = select.select([sock], [], [], wait)
+        if r:
+            got = sock.recv(4096)
+            if not got:
+                raise ConnectionError("serial socket closed during send")
+            echoed += len(got)
+            buf.extend(got)
+            out.write(got)
+            out.flush()
+            last_progress = time.monotonic()
+            continue
+        if sent - echoed <= ECHO_WINDOW:
+            break
+        if time.monotonic() - last_progress > ECHO_STALL:
+            raise TimeoutError(
+                f"Serial echo stalled during send ({{sent}}/{{len(data)}} B sent, {{echoed}} B echoed)"
+            )
+
 now = time.monotonic()
 idle_deadline = now + idle_timeout
 total_deadline = now + max_total_timeout
-out = sys.stdout.buffer
 
 while True:
     now = time.monotonic()

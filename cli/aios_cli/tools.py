@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .transport import SERIAL_MAX_BYTES
+
+# Peer prompt budget: serial line limit minus headroom for wrappers/headers added by the CLI.
+PEER_PROMPT_BYTES = SERIAL_MAX_BYTES - 512
+
 
 @dataclass(slots=True)
 class ToolSpec:
@@ -355,7 +360,7 @@ class ToolExecutor:
         max_result_bytes: int = 760,
         peer_query_fn: Callable[[str, str], str] | None = None,
         scratch_root: Path | None = None,
-        max_peer_prompt_bytes: int = 850,
+        max_peer_prompt_bytes: int = PEER_PROMPT_BYTES,
     ) -> None:
         self.cwd: Path = (cwd or Path.cwd()).resolve()
         self.scratch_root: Path = (scratch_root or (self.cwd / "scratch")).resolve()
