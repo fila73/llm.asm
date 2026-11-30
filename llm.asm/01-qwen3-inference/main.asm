@@ -111,6 +111,10 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    cmp     rax, MAX_GEN_TOKENS         ; GEN buffer holds MAX_GEN_TOKENS ids
+    jbe     .max_tok_ok
+    mov     eax, MAX_GEN_TOKENS
+.max_tok_ok:
     mov     [rel opt_max_tok], rax
     jmp     .arg_next
 
