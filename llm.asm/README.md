@@ -5,6 +5,16 @@ Zero C, zero C++, zero Rust, zero libc, zero libm, zero runtime dependencies.
 
 Assembled directly with `nasm` and linked with `ld`. Every math kernel (`expf`, `sincosf`, `RMSNorm`, `RoPE`, `SiLU`, `Softmax`), AVX2+FMA+F16C GEMM/GEMV engine, BPE tokenizer, `clone()`/`futex()` thread pool, bare-metal SMP kernel, analytical backward pass, AdamW optimizer, and live Unicode Braille TUI is hand-written x86-64 assembly (`17,252` lines total across all three projects).
 
+## Fork notes (AIOS)
+
+This tree is vendored into the AIOS repository and extended. Everything below is the delta over the upstream text; the rest of this document is unchanged upstream text except where noted.
+
+- **CPU baseline:** the `Makefile` default is `AVX1 ?= 1` (`-DAVX1_ONLY=1`): the shared kernels and the bare-metal OS then need only **AVX + F16C + SSSE3 + SSE4.1 + XSAVE** (no AVX2/FMA); `make AVX1=0` restores the upstream AVX2+FMA build. The OS boot check (`02-baremetal-os/boot.asm`) tests exactly these CPUID bits per mode.
+- **`.asmbin` formats:** `shared/transformer.asm` accepts v3 and v4 headers in addition to the upstream formats (`ASMBIN_VERSION*` in `shared/constants.inc`; `HDR_FLAGS` word in the header). v3 adds MoE parameters (`HDR_N_EXPERTS`, `HDR_TOP_K`), `Q4_0` weights, an untied/quantised LM head and an FP16 KV-cache flag; exporter: `scripts/export_moe_q4.py` (also handles dense Qwen3, e.g. `Qwen3-30B-A3B`). v4 adds the Qwen3-Next hybrid layout (Gated DeltaNet + gated full attention + sparse MoE + shared expert); exporter: `scripts/export_qwen3_next_q4.py`, contract in `../docs/qwen3_next_v4_spec.md`. Both exporters are pure NumPy and stream safetensors shards.
+- **Reference checks:** `scripts/verify_moe_ref.py`, `scripts/verify_qwen3_next_ref.py` (alongside the upstream `verify_ref.py`).
+- **OS additions** (see `02-baremetal-os/README.md`): `/system` and sampling commands, 16 KiB input lines, extra kernel cmdline options, loading the model from `model_addr=` or an ACPI NFIT NVDIMM.
+- **Not covered here:** the Python CLI (`../cli/`) and host scripts (`../scripts/`) belong to AIOS, not to this tree.
+
 ## The Trilogy
 
 | Project | Binary | Size | Deps | Key Numbers |
@@ -175,7 +185,7 @@ llm.asm/
 
 ## System Requirements
 
-- **CPU:** x86-64 with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer).
+- **CPU:** x86-64 with **AVX + F16C + SSSE3 + SSE4.1** for the default `AVX1=1` build; **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer) only for `AVX1=0` builds (upstream behaviour).
 - **Build tools:** `nasm` and GNU `binutils` (`ld`, `objcopy`).
   ```bash
   sudo apt install nasm binutils

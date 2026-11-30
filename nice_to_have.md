@@ -27,7 +27,7 @@
   - Alternativní cesta pro modely nebo hosty bez NVDIMM mapování.
 - [ ] **Replikace vah po NUMA uzlech / pinning vláken na lokální socket (volitelné):**
   - Pokud by bylo potřeba dále snižovat QPI provoz nad rámec 50/50 interleaved NVDIMM (např. při menších hustých modelech nebo pro sdílené attention/router váhy).
-- [ ] **Upstream PR / fix pro `scripts/mkiso.sh` + `CRLF` ochranu:**
+- [ ] **Upstream PR / fix pro `llm.asm/scripts/mkiso.sh` + `CRLF` ochranu:**
   - `.gitattributes` s `eol=lf` už chrání naše lokální repo při práci na Windows.
 - [ ] **Přepnutí `vm-250` / `vm-252` / `vm-253` / `vm-254` na `onboot: 1` (volitelné):**
   - Pokud mají bare-metal LLM VM startovat automaticky po rebootu Proxmoxu, stačí nastavit `qm set <vmid> --onboot 1`.

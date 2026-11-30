@@ -15,9 +15,19 @@ A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** dire
 
 ---
 
+## Fork notes (AIOS)
+
+Delta over the upstream text; the rest of this document is upstream text except where noted.
+
+- **CPU:** the `Makefile` default is `AVX1 ?= 1`, so the default kernel needs only AVX + F16C + SSSE3 + SSE4.1 + XSAVE (checked in `boot.asm`); AVX2 + FMA are required only with `make AVX1=0`.
+- **Models:** besides the upstream dense Qwen3 formats, the kernel loads `.asmbin` v3 (MoE, `Q4_0`; `../scripts/export_moe_q4.py`) and v4 (Qwen3-Next hybrid DeltaNet/attention/MoE; `../scripts/export_qwen3_next_q4.py`, `../../docs/qwen3_next_v4_spec.md`) models via `../shared/transformer.asm`.
+- **REPL commands** (`kernel.asm`): `/system [text]` (show/set the system prompt), `/clear`, `/think`, `/nothink`, `/bench`, `/halt`, `/temp [f]`, `/topp [f]`, `/seed [u64|random]`, `/help`.
+- **Input lines:** `LINE_BUF_SIZE = 16384` (16 KiB, `os_constants.inc`); `MAX_PROMPT_TOKENS = 20480` (`shared/constants.inc`).
+- **Kernel cmdline** (parsed by `parse_cmdline`): `prompt=`, `sys=`, `max_tokens=`, `ctx=`, `threads=`, `think=0|1`, `raw=0|1`, `shutdown=0|1`, `print_tokens=0|1`, `temp=`, `topp=`, `seed=`, `single_turn=`, `model_addr=`, `model_size=`. Model source order in `kernel.asm`: Multiboot module, then `model_addr=`, then an ACPI NFIT NVDIMM region.
+
 ## Prerequisites
 
-- x86-64 CPU with **AVX2 + FMA + F16C**.
+- x86-64 CPU with **AVX + F16C + SSSE3 + SSE4.1** (default `AVX1=1` build), or **AVX2 + FMA + F16C** for `AVX1=0` builds.
 - Core build & QEMU KVM:
   ```bash
   sudo apt install nasm binutils qemu-system-x86
@@ -137,7 +147,7 @@ qm start 250
 qm terminal 250
 ```
 
-*(Note: `--cpu host` is required so the VM exposes AVX2 + FMA, and `--balloon 0` ensures 2 GiB of contiguous guest RAM for the 649 MiB model + 449 MiB KV-cache arena.)*
+*(Note: `--cpu host` is required so the VM exposes the CPU features above (AVX2 + FMA only for `AVX1=0` builds), and `--balloon 0` ensures 2 GiB of contiguous guest RAM for the 649 MiB model + 449 MiB KV-cache arena.)*
 
 ---
 
