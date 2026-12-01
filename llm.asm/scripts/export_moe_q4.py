@@ -11,10 +11,14 @@ import argparse
 import concurrent.futures
 import json
 import os
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import numpy as np
 
 MAGIC = b"ASML"
@@ -243,27 +247,230 @@ def hf_url(repo: str, revision: str, filename: str) -> str:
     return f"https://huggingface.co/{repo}/resolve/{revision}/{filename}"
 
 
-def hf_download_json(repo: str, revision: str, filename: str, required: bool = True):
-    import requests
-
-    url = hf_url(repo, revision, filename)
-    resp = requests.get(url, headers=hf_headers(), timeout=60)
-    if resp.status_code == 404 and not required:
+def _curl_head_size(curl_bin: str, url: str, headers: dict, timeout: int = 30):
+    """Best-effort expected size of the final object (None when unknown)."""
+    cmd = [curl_bin, "-sSIL", "--connect-timeout", str(timeout), "--max-time", "120"]
+    for hk, hv in headers.items():
+        cmd.extend(["-H", f"{hk}: {hv}"])
+    cmd.append(url)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except Exception:
         return None
-    resp.raise_for_status()
-    return resp.json()
+    if proc.returncode != 0:
+        return None
+    linked = None
+    last_len = None
+    for line in (proc.stdout or "").splitlines():
+        k, _, v = line.partition(":")
+        k = k.strip().lower()
+        v = v.strip()
+        if k == "x-linked-size" and v.isdigit():
+            linked = int(v)
+        elif k == "content-length" and v.isdigit():
+            last_len = int(v)
+    return linked if linked is not None else last_len
 
 
-def hf_download_file(repo: str, revision: str, filename: str, dst_path: str):
-    import requests
+def validate_safetensors_file(path: str, expected_size=None) -> None:
+    """Raise ValueError if the file is not a complete safetensors file."""
+    size = os.path.getsize(path)
+    if expected_size is not None and size != expected_size:
+        raise ValueError(f"size {size} != expected {expected_size}")
+    if size < 8:
+        raise ValueError(f"file too small ({size} bytes)")
+    with open(path, "rb") as f:
+        (hlen,) = struct.unpack("<Q", f.read(8))
+        if hlen <= 0 or 8 + hlen > size:
+            raise ValueError(f"bad safetensors header length {hlen} for file size {size}")
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+    end = 0
+    for k, v in hdr.items():
+        if k != "__metadata__":
+            end = max(end, int(v["data_offsets"][1]))
+    if 8 + hlen + end > size:
+        raise ValueError(f"truncated: header expects {8 + hlen + end} bytes, file has {size}")
 
+
+def _rm(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _load_json_file(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _download_with_retry(
+    url: str,
+    dst_path: str,
+    headers: dict,
+    required: bool = True,
+    max_retries: int = 3,
+    backoff_base: float = 2.0,
+    backoff_cap: float = 300.0,
+    connect_timeout: int = 30,
+    speed_time: int = 60,
+    speed_limit: int = 1024,
+    resume: bool = False,
+    validate=None,
+    check_size: bool = False,
+) -> bool:
+    """Download URL to dst_path using curl (urllib fallback) with retries and exponential backoff.
+
+    Returns True on success, False if required=False and the server returned HTTP 404.
+    resume: keep dst_path.part between attempts and continue it with `curl -C -`.
+    check_size: HEAD the URL for the expected size; a mismatch is retried.
+    validate(path): called on the finished .part; raising means the file is bad (deleted, retried).
+    The .part file is always removed on final failure.
+    """
+    curl_bin = shutil.which("curl")
+    part_path = f"{dst_path}.part"
+    last_err = None
+    expected = None
+
+    try:
+        for attempt in range(max_retries + 1):
+            try:
+                if check_size and expected is None and curl_bin:
+                    expected = _curl_head_size(curl_bin, url, headers, connect_timeout)
+                have = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+                if have and (not resume or not curl_bin or (expected is not None and have > expected)):
+                    _rm(part_path)
+                    have = 0
+                if curl_bin:
+                    if not (expected is not None and have == expected):
+                        cmd = [
+                            curl_bin, "-sSL",
+                            "--connect-timeout", str(connect_timeout),
+                            "--speed-time", str(speed_time),
+                            "--speed-limit", str(speed_limit),
+                            "-o", part_path,
+                            "-w", "%{http_code}",
+                        ]
+                        if resume and have:
+                            cmd.extend(["-C", "-"])
+                        for hk, hv in headers.items():
+                            cmd.extend(["-H", f"{hk}: {hv}"])
+                        cmd.append(url)
+                        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                        code_str = (proc.stdout or "").strip()
+                        status = int(code_str) if code_str.isdigit() else 0
+                        if proc.returncode != 0:
+                            if proc.returncode == 33:  # server cannot resume
+                                _rm(part_path)
+                            raise RuntimeError(f"curl exit {proc.returncode}: {(proc.stderr or '').strip()}")
+                        if status == 404:
+                            _rm(part_path)
+                            if not required:
+                                return False
+                            raise FileNotFoundError(f"HTTP 404 for {url}")
+                        if status < 200 or status >= 300:
+                            _rm(part_path)  # an error body may have been written / appended
+                            raise RuntimeError(f"HTTP {status} for {url}")
+                else:
+                    req = urllib.request.Request(url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=max(connect_timeout, speed_time)) as resp:
+                        with open(part_path, "wb") as f:
+                            while True:
+                                chunk = resp.read(8 * 1024 * 1024)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                got = os.path.getsize(part_path)
+                if expected is not None and got != expected:
+                    if got > expected:
+                        _rm(part_path)
+                    raise RuntimeError(f"size mismatch for {os.path.basename(url)}: got {got}, expected {expected}")
+                if validate is not None:
+                    try:
+                        validate(part_path)
+                    except Exception:
+                        _rm(part_path)
+                        raise
+                os.replace(part_path, dst_path)
+                return True
+            except FileNotFoundError:
+                raise
+            except urllib.error.HTTPError as exc:
+                _rm(part_path)
+                if exc.code == 404:
+                    if not required:
+                        return False
+                    raise FileNotFoundError(f"HTTP 404 for {url}") from exc
+                last_err = exc
+            except Exception as exc:
+                if not resume:
+                    _rm(part_path)
+                last_err = exc
+
+            if attempt < max_retries:
+                wait_s = min(backoff_cap, backoff_base * (2**attempt))
+                print(
+                    f"  [retry {attempt + 1}/{max_retries}] download failed for {os.path.basename(url)} "
+                    f"({last_err}); sleeping {wait_s:.1f}s...",
+                    flush=True,
+                )
+                time.sleep(wait_s)
+
+        raise RuntimeError(f"Failed to download {url} after {max_retries + 1} attempts: {last_err}")
+    except BaseException:
+        _rm(part_path)
+        raise
+
+
+def hf_download_json(
+    repo: str,
+    revision: str,
+    filename: str,
+    required: bool = True,
+    max_retries: int = 5,
+    backoff_base: float = 2.0,
+):
     url = hf_url(repo, revision, filename)
-    with requests.get(url, headers=hf_headers(), stream=True, timeout=120) as resp:
-        resp.raise_for_status()
-        with open(dst_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8 * 1024 * 1024):
-                if chunk:
-                    f.write(chunk)
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        ok = _download_with_retry(
+            url,
+            tmp_path,
+            hf_headers(),
+            required=required,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            validate=_load_json_file,
+        )
+        if not ok:
+            return None
+        return _load_json_file(tmp_path)
+    finally:
+        _rm(tmp_path)
+
+
+def hf_download_file(
+    repo: str,
+    revision: str,
+    filename: str,
+    dst_path: str,
+    max_retries: int = 7,
+    backoff_base: float = 5.0,
+):
+    """Shard download: 8 attempts, backoff 5,10,...,300 s cap, resume, size + safetensors check."""
+    url = hf_url(repo, revision, filename)
+    _download_with_retry(
+        url,
+        dst_path,
+        hf_headers(),
+        required=True,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        resume=True,
+        check_size=True,
+        validate=validate_safetensors_file,
+    )
 
 
 def build_layout_and_tensor_map(
@@ -616,6 +823,10 @@ def export_moe(
 
     if tmp_dir:
         os.makedirs(tmp_dir, exist_ok=True)
+        # leftovers of a crashed earlier run (random names, never reused) would eat the tight disk
+        for name in os.listdir(tmp_dir):
+            if name.startswith("tmp") and (name.endswith(".safetensors") or name.endswith(".safetensors.part")):
+                _rm(os.path.join(tmp_dir, name))
 
     vocab_size = int(cfg["vocab_size"])
     tok_blob = build_tokenizer_blob(tj, vocab_size)
