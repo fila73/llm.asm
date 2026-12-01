@@ -665,6 +665,18 @@ def test_trio_fallback_extraction_rules() -> None:
     assert _extract_blocks("```python\n# test_solution.py\ndef test_f(): pass\n```")["test_solution.py"][1] is True
     assert _extract_blocks("```python\nprint(1)\n```")["solution.py"][1] is False
 
+    # One block holding both files, separated by path-prefixed filename comments (VM 253, 2026-12-01).
+    both = _extract_blocks(
+        "```python\n# scratch/run_x/solution.py\n\nclass Game:\n    pass\n\n"
+        "# scratch/run_x/test_solution.py\n\nfrom solution import Game\n\ndef test_g():\n    Game()\n```"
+    )
+    assert set(both) == {"solution.py", "test_solution.py"}
+    assert both["solution.py"][1] is True and "def test_g" not in both["solution.py"][0]
+    assert both["test_solution.py"][1] is True and "class Game" not in both["test_solution.py"][0]
+    # An indented filename comment is not a file boundary.
+    one = _extract_blocks("```python\ndef f():\n    # solution.py\n    return 1\n```")
+    assert set(one) == {"solution.py"} and "return 1" in one["solution.py"][0]
+
     existing = "def add(a, b):\n    return a + b\n\n\nclass K:\n    pass\n"
     assert _fallback_may_write(None, "print(1)\n", False)  # new file
     assert not _fallback_may_write(None, "def broken(:\n", True)  # never unparsable

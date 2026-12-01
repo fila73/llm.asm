@@ -36,7 +36,12 @@ _PY_LANGS = {"", "python", "py", "python3"}
 _FENCE_RE = re.compile(r"```([^\n`]*)\r?\n(.*?)(?:```|\Z)", re.DOTALL)
 _FILE_LABEL_RE = re.compile(r"(?<![\w])(test_solution|solution)\.py")
 _BARE_NAME_RE = re.compile(r"(test_solution|solution)\.py")
-_FIRST_LINE_LABEL_RE = re.compile(r"\s*#\s*(test_solution|solution)\.py\s*")
+_FIRST_LINE_LABEL_RE = re.compile(r"\s*#\s*(?:[\w.\-/\\]*[/\\])?(test_solution|solution)\.py\s*")
+# A column-0 comment that is exactly a (possibly path-prefixed) filename: starts a new file inside
+# one fenced block ("# scratch/<run>/solution.py ... # scratch/<run>/test_solution.py ...").
+_FILE_MARKER_LINE_RE = re.compile(
+    r"^#[ \t]*(?:[\w.\-/\\]*[/\\])?(?:test_solution|solution)\.py[ \t]*\r?$", re.MULTILINE
+)
 _HAS_TEST_RE = re.compile(r"\bdef\s+test_")
 _VERDICT_RE = re.compile(
     r"^[\s>#-]*(?:\d+[.)]\s*)?verdi(?:ct|kt)\s*[:=-]\s*(?P<rest>.*)$", re.IGNORECASE | re.MULTILINE
@@ -70,15 +75,27 @@ def _extract_blocks(text: str) -> dict[str, tuple[str, bool]]:
     """
     files: dict[str, tuple[str, bool]] = {}
     prev_end = 0
+    segments: list[tuple[list[str], str, str]] = []
     for match in _FENCE_RE.finditer(text):
         tokens = match.group(1).split()
-        code = match.group(2).rstrip("\n") + "\n"
+        body = match.group(2)
         preceding = text[prev_end : match.start()][-200:]
         prev_end = match.end()
         first = tokens[0] if tokens else ""
-        bare = _BARE_NAME_RE.fullmatch(first)
-        if first.lower() not in _PY_LANGS and not bare:
+        if first.lower() not in _PY_LANGS and not _BARE_NAME_RE.fullmatch(first):
             continue
+        # One block holding both files: split at each filename comment line. The part before the
+        # first marker keeps the fence's own label; the marked parts are labelled by their marker.
+        cuts = [m.start() for m in _FILE_MARKER_LINE_RE.finditer(body)]
+        if not cuts or body[: cuts[0]].strip():
+            segments.append((tokens, body[: cuts[0]] if cuts else body, preceding))
+        for start, end in zip(cuts, cuts[1:] + [len(body)]):
+            segments.append((["python"], body[start:end], ""))
+
+    for tokens, body, preceding in segments:
+        code = body.rstrip("\n") + "\n"
+        first = tokens[0] if tokens else ""
+        bare = _BARE_NAME_RE.fullmatch(first)
         if not code.strip():
             continue
 
