@@ -333,7 +333,7 @@ phase_export() {
             sleep 2
         done
         [[ "${net_ok}" == "1" ]] || die "CT ${EXPORT_CT} has no network (deb.debian.org unresolved after ~60 s)."
-        pct exec "${EXPORT_CT}" -- bash -c "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-numpy python3-requests"
+        pct exec "${EXPORT_CT}" -- bash -c "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-numpy python3-requests curl ca-certificates"
         # Copied at run time from the repo checkout (EXPORT_SCRIPT), never embedded here.
         pct push "${EXPORT_CT}" "${EXPORT_SCRIPT}" /root/export_moe_q4.py
         pct exec "${EXPORT_CT}" -- env "TMPDIR=${MOUNT_DIR}/.tmp" python3 -u /root/export_moe_q4.py \
