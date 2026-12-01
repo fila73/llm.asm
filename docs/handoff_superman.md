@@ -9,6 +9,8 @@
 > - The script now uses `--memory 12288` (`6144` MiB per NUMA node, QEMU `-m 12288`) with `MAX_SEQ_LEN=40960`, following `handoff_trio_v2.md` 1.3 (`7.34 GiB` KV cache vs `9 GiB` contiguous above 4G). Section 2 item 2 below recommended `16384` MiB for `ctx=40960`, or `12288` MiB only with `ctx=32768`. The `12288` MiB + `ctx=40960` combination is **not live-verified**; confirm it (or switch to `16384` MiB with `VM_MEMORY_MB=16384`; `VM_MAXMEM` must then still cover model `~126 GiB` + guest RAM) when creating VM 255. RAM is overridable via `VM_MEMORY_MB` (per NUMA node = half, `VM_NODE_MB`).
 > - `LV_SIZE` (`160G`) and `mkfs.ext4 -F -m 1` are now **done** in the script (section 2 item 1).
 > - Items 4-6 (HTTP retry/backoff in `export_moe_q4.py`, `VmProfile.default_timeout`, 64-bit offset audit) were not touched.
+>
+> **Update 2026-12-01 (script hardening, still not executed):** `deploy_superman_235b.sh` now takes a phase (`preflight|provision|export|vm|cleanup|all`, default `all`; `export` is meant to run detached via `setsid nohup`, log on the 160G volume). Default `VM_MEMORY_MB=16384` (8192 MiB per NUMA node, replaces the 12288 default above), `VM_MAXMEM=160G`. Preflight checks thin-pool free space (>= 145 GiB), CT storage, root-fs avoidance and host RAM; VM/CT IDs 105/106/250/252/253/254 are protected, only VM 255 and CT 251 are written. The NVDIMM address is no longer fixed at 16 GiB (inside guest RAM for 16384 MiB): `NVDIMM_ADDR` defaults to RAM+2 GiB (`0x480000000` for 16384, `0x380000000` for 12288); the kernel reads it from ACPI NFIT, so no ISO rebuild.
 
 ## 1. Verified Target Model Specs (`Qwen/Qwen3-235B-A22B-Instruct-2507`)
 

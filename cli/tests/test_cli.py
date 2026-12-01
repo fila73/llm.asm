@@ -936,7 +936,7 @@ def test_deploy_superman_script_present_and_lf() -> None:
     assert "2097152" in text
     assert "40960" in text
     assert "255" in text
-    assert "0x400000000" in text
+    assert "0x400000000" not in text  # fixed 16 GiB addr lies inside guest RAM for 16384 MiB; computed instead
     assert "asm-llm-30b-os.iso" in text
     # Wave 2.3: verified exporter flags, scsi cdrom, 12 GiB RAM (6144 MiB per NUMA node), CT 251 fallback.
     assert "--out " in text and "--output" not in text
@@ -945,11 +945,11 @@ def test_deploy_superman_script_present_and_lf() -> None:
     assert "--scsihw virtio-scsi-pci" in text
     assert '--scsi0 "${ISO_STORAGE},media=cdrom"' in text
     assert "--boot order=scsi0" in text and "--balloon 0" in text
-    assert 'VM_MEMORY_MB="${VM_MEMORY_MB:-12288}"' in text and "--memory 8192" not in text
+    assert 'VM_MEMORY_MB="${VM_MEMORY_MB:-16384}"' in text and "--memory 8192" not in text
     assert '--memory "${VM_MEMORY_MB}"' in text and 'VM_NODE_MB="${VM_NODE_MB:-$((VM_MEMORY_MB / 2))}"' in text
     assert text.count("memory=${VM_NODE_MB}") == 2 and "memory=4096" not in text
     assert 'VM_MAXMEM="${VM_MAXMEM:-160G}"' in text
-    assert "-m ${VM_MEMORY_MB},slots=4,maxmem=${VM_MAXMEM}" in text
+    assert "-m ${VM_MEMORY_MB},slots=${VM_NVDIMM_SLOTS},maxmem=${VM_MAXMEM}" in text
     assert 'LV_SIZE="${LV_SIZE:-160G}"' in text and "mkfs.ext4 -F -m 1" in text
     assert "defaults,noatime,nofail" in text
     assert '${MODEL_BIN}.done' in text and 'FORCE_EXPORT' in text and 'FORCE_RECONFIGURE' in text
@@ -958,6 +958,22 @@ def test_deploy_superman_script_present_and_lf() -> None:
     assert 'EXPORT_CT="${EXPORT_CT:-251}"' in text
     assert "trap cleanup_ct EXIT" in text and "pct destroy" in text and "--purge" in text
     assert "import numpy, requests" in text
+    # Safety hardening: phases, preflight, protected IDs, computed NVDIMM address, done marker after checks.
+    for phase in ("preflight)", "provision)", "export)", "vm)", "cleanup)", "all)"):
+        assert phase in text
+    assert 'PHASE="${1:-${PHASE:-all}}"' in text
+    assert 'PROTECTED_IDS="${PROTECTED_IDS:-105 106 250 252 253 254}"' in text
+    assert "check_pool_space" in text and "POOL_MIN_FREE_GIB" in text and "metadata_percent" in text
+    assert "check_ct_storage" in text and "check_mount_not_root" in text
+    assert 'export TMPDIR="${MOUNT_DIR}/.tmp"' in text
+    assert "check_host_memory" in text and "MemAvailable" in text and "TRIO_IDS" in text
+    assert 'NVDIMM_ADDR="${NVDIMM_ADDR:-' in text and "addr=${NVDIMM_ADDR}" in text and "unarmed=on" in text
+    assert "512 * GIB" in text
+    assert 'pct push "${EXPORT_CT}" "${EXPORT_SCRIPT}"' in text and "fstrim" in text
+    assert text.index(': > "${MODEL_DONE}"') > text.index("MIN_MODEL_GIB * GIB ))")
+    # Only VM 255 / CT 251 are written to: no qm start/stop/destroy etc. anywhere.
+    assert not re.search(r"\bqm (start|stop|shutdown|reset|destroy|resume|suspend)\b", text)
+    assert not re.search(r"\bpct (set|resize)\b", text)
 
 
 def test_proxmox_controller_start_vm_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
