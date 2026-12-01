@@ -10,8 +10,16 @@
 - [x] **Trio specializovaných VM (`Instruct-2507` `252`, `Coder-30B` `253`, `Qwen3-Next-80B` `254`) + nativní `/system` + multi-VM kooperace (Hotovo v `237cab8`, `c4a86aa`, `23bedf2`, `57a728b`, `dbb0600`, `c9c7605`):**
   - `.asmbin` v4 s Gated DeltaNet (`36L`), Gated Full Attention (`12L`, `partial_rotary_factor=0.25`, `head_dim=256`), `512`-expertním MoE + `shared_expert` a `model_reset_state()` na `/clear`.
   - Nativní `/system` prompt v bare-metal OS (`TOK_SYSTEM = 8948`) a v `aios-cli` (`DEFAULT_SYSTEM_PROMPT`, `--system` / `--no-system` / `/system`), `/vm`, `@<alias>`, `ask_vm` / `ask_coder`, `/delegate`, `/review` a `/mode [status|trio|superman]`.
-- [ ] **Spuštění nasazení `VM 255` (`Qwen/Qwen3-235B-A22B-Instruct-2507`, režim Superman):**
-  - Připravený host skript [scripts/deploy_superman_235b.sh](scripts/deploy_superman_235b.sh) (opravený v `fa41640`/`2c4543e`, ověřen jen `bash -n` + unit testem, zatím nespuštěn) a přepínač `/mode superman` v `aios-cli` už jsou v repozitáři; zbývá skript spustit na `10.0.1.63` (na thin poolu `jedna`), aby se vyexportoval `.asmbin` v3 a vytvořila `VM 255`.
+- [x] **Nasazení `VM 255` (`Qwen/Qwen3-235B-A22B-Instruct-2507`, režim Superman) — hotovo 2026-12-01:**
+  - [scripts/deploy_superman_235b.sh](scripts/deploy_superman_235b.sh) spuštěn na `10.0.1.63`: export `.asmbin` v3 (`123,9 GiB`, `9 h 47 min`), `VM 255` s `16384 MiB` RAM a NVDIMM `addr=0x480000000`, živě ověřeno `/mode superman` <-> `/mode trio` (decode `~0,6–0,8 tok/s`). Podrobnosti v [docs/handoff_superman.md](docs/handoff_superman.md).
+  - Neověřeno: sériový výpis bootu `255`; tool calling / workflow / `/trio` na `255`; dlouhé kontexty (max `658` z `40960`); varianta `12288 MiB`; opakování/obnova exportu proti skutečným výpadkům HuggingFace; `/mode superman` z interaktivního REPL.
+- [ ] **Známé problémy `VM 255` / režimu Superman (nalezeno při živém testu 2026-12-01):**
+  - Swap hosta (`8 GiB`) se při startu `VM 255` zcela zaplní (page cache `124 GiB` souboru + anonymní kopie, `share=off prealloc=on`): `VmSwap` `255` až `4,8 GiB`, odswapovány i VM `105` / `106` (`1,6 -> 3,7 GiB` a `0,5 -> 1,2 GiB` po dvou startech). Bez OOM. Při běžící `255`: used `144 GiB`, available `~44 GiB` z `188 GiB`; nejhorší případ (VM `105` + `106` na nakonfigurovaných `24` + `32 GiB`) překročí `MemTotal` o `~9 GiB`. Náměty: hugepages / `share=on` bez soukromé kopie, zahodit page cache před startem, nižší swappiness, menší RAM hosta.
+  - Po druhém (teplém) startu `255` se první prompt vrátil jako „It seems like your message might be incomplete...“ s jen `10` prefill tokeny (text uživatele se k modelu nedostal); opakování odpovědělo správně. Příčina neprozkoumána, nejspíš stejná třída jako známé „prompt poslaný hned po `qm start` se ztratí“; CLI nemá sondu připravenosti po `qm start`.
+  - Přepnutí režimu stojí `~5,5 min` v každém směru (prealloc `124 GiB`, resp. 3 modelů Tria).
+  - V Git Bash vyžaduje `--once "/bench"` proměnnou `MSYS_NO_PATHCONV=1` (zkomolení úvodního lomítka).
+  - Thin pool `jedna` zůstává přeúčtovaný (disk TrueNAS `1792 GiB` virtuálně, `64,9 %` zapsáno); autoextend je vypnutý.
+  - Exportér `export_moe_q4.py` nemá obnovu po pádu procesu (restart od nuly).
 - [ ] **Batched `GEMM` prefill (volitelné, Wave 3 — nezahájeno):**
   - Zrychlení zpracování dlouhých promptů (prefill) sdílením načtených vah přes více tokenů najednou místo sekvenčního `GEMV` po jednom tokenu.
   - Vstup pro rozhodnutí: naměřený prefill `5.55 tok/s` na VM `252` (`1950` tokenů, 8+ KiB canary) a `15 min 40 s` pro jeden `/trio` běh.
