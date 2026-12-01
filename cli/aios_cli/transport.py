@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from .vm_registry import get_vm_profile
+
 
 @dataclass(slots=True)
 class TurnStats:
@@ -66,7 +68,7 @@ class ProxmoxControllerProtocol(Protocol):
 
     def start_vm(self, vmid: int) -> None: ...
 
-    def stop_vm(self, vmid: int, timeout_s: int = 30) -> None: ...
+    def stop_vm(self, vmid: int, timeout_s: int | None = None) -> None: ...
 
 
 def parse_qm_list(output: str) -> dict[int, dict[str, Any]]:
@@ -164,14 +166,22 @@ class ProxmoxController:
         return parse_free_mem_gb(out)
 
     def start_vm(self, vmid: int) -> None:
-        """Start a Proxmox VM via `qm start <vmid> --timeout 300`."""
+        """Start a Proxmox VM via `qm start <vmid> --timeout <profile start_timeout>`.
+
+        The ssh call gets 10 s more than qm itself so qm reports its own failure first.
+        """
+        profile = get_vm_profile(vmid)
+        start_timeout = profile.start_timeout if profile is not None else 300
         self._ssh_run(
-            ["qm", "start", str(vmid), "--timeout", "300"],
-            timeout=max(310.0, self.timeout),
+            ["qm", "start", str(vmid), "--timeout", str(start_timeout)],
+            timeout=max(start_timeout + 10.0, self.timeout),
         )
 
-    def stop_vm(self, vmid: int, timeout_s: int = 30) -> None:
-        """Stop a Proxmox VM via `qm stop <vmid>`."""
+    def stop_vm(self, vmid: int, timeout_s: int | None = None) -> None:
+        """Stop a Proxmox VM via `qm stop <vmid>` (default timeout from its profile)."""
+        if timeout_s is None:
+            profile = get_vm_profile(vmid)
+            timeout_s = profile.stop_timeout if profile is not None else 30
         self._ssh_run(
             ["qm", "stop", str(vmid), "--timeout", str(max(1, timeout_s))],
             timeout=max(10.0, float(timeout_s) + 10.0),
@@ -479,14 +489,27 @@ class BareMetalSerialTransport:
         host: str = "10.0.1.63",
         user: str = "root",
         vmid: int = 250,
-        timeout: float = 120.0,
-        max_total_timeout: float = 1800.0,
+        timeout: float | None = None,
+        max_total_timeout: float | None = None,
     ) -> None:
+        """`timeout`/`max_total_timeout` given explicitly are user overrides and win over
+        the VM profile (`default_timeout`/`max_total_timeout`); None means use the profile."""
         self.host = host
         self.user = user
         self.vmid = vmid
-        self.timeout = timeout
-        self.max_total_timeout = max_total_timeout
+        self.timeout_override = timeout
+        self.max_total_override = max_total_timeout
+        profile = get_vm_profile(vmid)
+        self.timeout = (
+            timeout if timeout is not None else (profile.default_timeout if profile else 120.0)
+        )
+        total = (
+            max_total_timeout
+            if max_total_timeout is not None
+            else (profile.max_total_timeout if profile else 1800.0)
+        )
+        # The total cap must never be below the idle timeout.
+        self.max_total_timeout = max(total, self.timeout)
 
     @property
     def target(self) -> str:
@@ -582,8 +605,8 @@ class BareMetalSerialTransport:
             host=self.host,
             user=self.user,
             vmid=vmid,
-            timeout=self.timeout,
-            max_total_timeout=self.max_total_timeout,
+            timeout=self.timeout_override,
+            max_total_timeout=self.max_total_override,
         )
 
     def vm_status(self) -> str:

@@ -51,6 +51,10 @@ class VmProfile:
     ctx_max: int = 40960
     default_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     tool_result_bytes: int = 2048  # default tool-output budget; bounded by prefill time
+    default_timeout: float = 120.0  # serial idle timeout (s); matches the old transport default
+    max_total_timeout: float = 1800.0  # hard cap for one serial turn (s)
+    start_timeout: int = 300  # `qm start --timeout` (s); matches the old hard-coded value
+    stop_timeout: int = 30  # `qm stop --timeout` (s); matches the old default
 
 
 VM_PROFILES: tuple[VmProfile, ...] = (
@@ -107,6 +111,12 @@ VM_PROFILES: tuple[VmProfile, ...] = (
         mode_group="superman",
         approx_ram_gb=140.0,
         ctx_max=40960,
+        # ~0.6-0.8 tok/s: 150-token prefill is ~200-250 s of silence before the first token.
+        default_timeout=600.0,
+        max_total_timeout=3600.0,
+        # qm start preallocates a 126 GiB NVDIMM (5-10 min); qm stop frees it.
+        start_timeout=900,
+        stop_timeout=120,
     ),
 )
 

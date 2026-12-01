@@ -40,8 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=120.0,
-        help="Idle serial stall timeout in seconds (default: 120.0)",
+        default=None,
+        help="Idle serial stall timeout in seconds; overrides the per-VM default "
+        "(120 s, 600 s for VM 255)",
     )
     parser.add_argument(
         "--temp",
@@ -144,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             user=args.user,
             vmid=args.vmid,
-            timeout=max(5.0, args.timeout),
+            timeout=max(5.0, args.timeout) if args.timeout is not None else None,
         )
     )
     if args.no_system:
