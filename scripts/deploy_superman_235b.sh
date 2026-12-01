@@ -162,7 +162,7 @@ check_mount_not_root() {
 # (c) host RAM: model + guest RAM + configured memory of other running VMs (excluding Trio and VMID).
 check_host_memory() {
     if [[ "${SKIP_MEM_CHECK}" == "1" ]]; then echo "  [skip] RAM check (SKIP_MEM_CHECK=1)"; return 0; fi
-    local total_mib avail_mib model_mib guest_mib others_mib=0 trio_mib=0 id mem need_mib state
+    local total_mib avail_mib model_mib guest_mib others_mib=0 trio_mib=0 id mem need_mib now_mib rss state
     local other_list="" trio_list=""
     total_mib=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 ))
     avail_mib=$(( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) / 1024 ))
@@ -178,6 +178,13 @@ check_host_memory() {
         mem="$(qm config "${id}" 2>/dev/null | awk -F': ' '/^memory:/ {print $2}' | grep -oE '[0-9]+' | head -n1 || true)"
         mem="${mem:-0}"
         if in_list "${id}" "${TRIO_IDS}"; then
+            # Trio VMs pin their model as anonymous memory (share=off,prealloc=on), so what stopping them really
+            # frees is the QEMU process RSS, not just the configured guest RAM.
+            rss=0
+            if [[ -r "/var/run/qemu-server/${id}.pid" ]]; then
+                rss="$(awk '/^VmRSS:/ {print int($2/1024)}' "/proc/$(cat "/var/run/qemu-server/${id}.pid")/status" 2>/dev/null || true)"
+            fi
+            (( ${rss:-0} > mem )) && mem="${rss}"
             trio_mib=$(( trio_mib + mem )); trio_list+=" ${id}=${mem}"
         else
             others_mib=$(( others_mib + mem )); other_list+=" ${id}=${mem}"
@@ -186,12 +193,16 @@ check_host_memory() {
     need_mib=$(( model_mib + guest_mib + others_mib + MEM_OVERHEAD_MB ))
     echo "  Host RAM: MemTotal ${total_mib} MiB, MemAvailable ${avail_mib} MiB."
     echo "  Need: model ${model_mib} + guest ${guest_mib} + other running VMs ${others_mib} (${other_list:- none}) + overhead ${MEM_OVERHEAD_MB} = ${need_mib} MiB."
-    echo "  Trio VMs running (stopped only when VM ${VMID} starts): ${trio_mib} MiB (${trio_list:- none})."
+    echo "  Trio VMs running (stopped only when VM ${VMID} starts), RSS or configured: ${trio_mib} MiB (${trio_list:- none})."
     if (( need_mib > total_mib )); then
         warn "worst case ${need_mib} MiB exceeds MemTotal ${total_mib} MiB (other VMs at their configured maximum)."
     fi
-    if (( need_mib > avail_mib + trio_mib )); then
-        die "even MemAvailable (${avail_mib}) + Trio memory (${trio_mib}) = $(( avail_mib + trio_mib )) MiB cannot cover ${need_mib} MiB (SKIP_MEM_CHECK=1 to override)."
+    # MemAvailable already accounts for what the other VMs use right now, so the abort test compares only
+    # model + guest + overhead against MemAvailable + memory freed by stopping the Trio.
+    now_mib=$(( model_mib + guest_mib + MEM_OVERHEAD_MB ))
+    echo "  Right now: need ${now_mib} MiB, MemAvailable ${avail_mib} + Trio ${trio_mib} = $(( avail_mib + trio_mib )) MiB."
+    if (( now_mib > avail_mib + trio_mib )); then
+        die "MemAvailable (${avail_mib}) + Trio memory (${trio_mib}) = $(( avail_mib + trio_mib )) MiB cannot cover ${now_mib} MiB (SKIP_MEM_CHECK=1 to override)."
     fi
 }
 
